@@ -30,6 +30,9 @@ const (
 	defaultShutdownBudget       = 24 * time.Second
 	minShutdownFlushTimeout     = 4 * time.Second
 	defaultStartRetryInterval   = 5 * time.Second
+	// maxPushBatchUsers bounds a single PushTraffic request so very large nodes report in several
+	// moderately sized requests instead of one huge (slow, timeout-prone) body.
+	maxPushBatchUsers = 2000
 )
 
 type serverStartError struct {
@@ -315,7 +318,12 @@ func (w *nodeWorker) runLoop(ctx context.Context, bootstrapSem chan struct{}) {
 			logger.Errorf("[node %d] Inbound start failed (retrying in %s): %v", w.nodeID, retryDur, err)
 		} else {
 			localStartRetries = 0
-			bootstrapSem <- struct{}{}
+			select {
+			case bootstrapSem <- struct{}{}:
+			case <-ctx.Done():
+				w.pendingServer = nil
+				return
+			}
 			err := w.syncFromPanel(ctx, true)
 			<-bootstrapSem
 			if err == nil {
@@ -442,7 +450,7 @@ func (w *nodeWorker) buildACL(routes []acl.DynamicRoute) *acl.Engine {
 	return w.aclPool.getOrBuild(w.nodeID, w.cfg, w.baseACL, routes)
 }
 
-func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) error {
+func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) (retErr error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
@@ -451,6 +459,16 @@ func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) error {
 	effectiveSpec := w.curSpec
 
 	newSpec, err := w.client.FetchNodeConfig(reqCtx)
+	if err == nil && newSpec != nil {
+		// The client latched the new config ETag already. If the rest of this sync fails before the
+		// new spec is adopted, drop the ETag so the next poll re-fetches the full config instead of
+		// getting a 304 for a spec we never applied (first-sync 304 / clear / refetch flip-flop).
+		defer func() {
+			if retErr != nil && w.curSpec != newSpec {
+				w.client.ClearNodeConfigETag()
+			}
+		}()
+	}
 	if err != nil {
 		if !errors.Is(err, panel.ErrNotModified) {
 			return err
@@ -567,24 +585,7 @@ func (w *nodeWorker) pushToPanel(ctx context.Context) {
 	}
 
 	batch := w.tracker.HarvestTraffic(1024)
-	if len(batch) > 0 {
-		// Use a detached bounded context for already-started PushTraffic so SIGTERM mid-push
-		// never cancels an in-flight traffic report (which would risk double counting on
-		// shutdown flush) while staying well within systemd's 30s TimeoutStopUSec.
-		trafficCtx, trafficCancel := context.WithTimeout(context.Background(), w.trafficTimeout())
-		err := w.client.PushTraffic(trafficCtx, batch)
-		trafficCancel()
-		if err != nil {
-			if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-				logger.Warnf("[node %d] PushTraffic (%d users) timed out during shutdown; skipping rollback to avoid double counting: %v", w.nodeID, len(batch), err)
-			} else {
-				logger.Warnf("[node %d] PushTraffic (%d users) failed, rolling back counters: %v", w.nodeID, len(batch), err)
-				w.tracker.RollbackTraffic(batch)
-			}
-		} else {
-			logger.Debugf("[node %d] Pushed traffic for %d active users", w.nodeID, len(batch))
-		}
-	}
+	w.pushTrafficBatched(ctx, batch)
 
 	// Skip non-essential alive/status pushes when shutting down.
 	if ctx.Err() != nil {
@@ -611,6 +612,47 @@ func (w *nodeWorker) pushToPanel(ctx context.Context) {
 	}
 }
 
+// pushOutcomeAmbiguous reports whether a failed PushTraffic may nevertheless have been applied by the
+// panel (request sent, then timeout / connection loss). Rolling such a batch back would bill it twice.
+func pushOutcomeAmbiguous(err error) bool {
+	if err == nil || errors.Is(err, panel.ErrNotDelivered) {
+		return false
+	}
+	return errors.Is(err, panel.ErrDeliveryUnknown) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// pushTrafficBatched reports harvested traffic in bounded chunks. Each chunk uses a detached bounded
+// context so SIGTERM mid-push never cancels an in-flight report. Definitive failures (panel answered
+// with an error, or the request never left) roll back the failed chunk and every unsent chunk;
+// ambiguous failures (request sent, outcome unknown) are NOT rolled back, matching the shutdown path's
+// at-most-once semantics so a panel that already applied the report never bills it twice.
+func (w *nodeWorker) pushTrafficBatched(ctx context.Context, batch []stats.TrafficDelta) {
+	for len(batch) > 0 {
+		n := min(len(batch), maxPushBatchUsers)
+		chunk := batch[:n]
+		trafficCtx, trafficCancel := context.WithTimeout(context.Background(), w.trafficTimeout())
+		err := w.client.PushTraffic(trafficCtx, chunk)
+		trafficCancel()
+		if err != nil {
+			if pushOutcomeAmbiguous(err) {
+				logger.Warnf("[node %d] PushTraffic (%d users) outcome unknown (request sent, no confirmed reply); skipping rollback to avoid double counting: %v", w.nodeID, len(chunk), err)
+				batch = batch[n:]
+				if ctx.Err() != nil {
+					// Shutting down: leave the rest for the final flush in shutdown().
+					w.tracker.RollbackTraffic(batch)
+					return
+				}
+				continue
+			}
+			logger.Warnf("[node %d] PushTraffic (%d users) failed, rolling back counters: %v", w.nodeID, len(batch), err)
+			w.tracker.RollbackTraffic(batch)
+			return
+		}
+		logger.Debugf("[node %d] Pushed traffic for %d active users", w.nodeID, len(chunk))
+		batch = batch[n:]
+	}
+}
+
 func (w *nodeWorker) shutdown() {
 	if w.pendingServer != nil {
 		w.pendingServer.Close()
@@ -630,11 +672,15 @@ func (w *nodeWorker) shutdown() {
 	}
 	flushCtx, cancel := context.WithTimeout(context.Background(), w.flushTimeout())
 	defer cancel()
-	if err := w.client.PushTraffic(flushCtx, batch); err != nil {
-		logger.Warnf("[node %d] Final traffic flush failed, %d users' traffic lost: %v", w.nodeID, len(batch), err)
-		return
+	for len(batch) > 0 {
+		n := min(len(batch), maxPushBatchUsers)
+		if err := w.client.PushTraffic(flushCtx, batch[:n]); err != nil {
+			logger.Warnf("[node %d] Final traffic flush failed, %d users' traffic lost: %v", w.nodeID, len(batch), err)
+			return
+		}
+		logger.Infof("[node %d] Final traffic flush pushed %d users", w.nodeID, n)
+		batch = batch[n:]
 	}
-	logger.Infof("[node %d] Final traffic flush pushed %d users", w.nodeID, len(batch))
 }
 
 func listenerNeedsRestart(oldSpec, newSpec *panel.NodeSpec) bool {

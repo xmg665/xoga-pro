@@ -88,15 +88,17 @@ func (c *SSPanelClient) modURL(path string, includeNodeID bool) string {
 	return c.baseURL + path + "?" + q.Encode()
 }
 
+// Numeric fields use flex types: legacy PHP SSPanel builds frequently emit numbers as JSON strings
+// (`"ret":"1"`, `"sort":"11"`), which must not break node bootstrap.
 type sspanelNodeResp struct {
-	Ret  int `json:"ret"`
+	Ret  flexInt `json:"ret"`
 	Data struct {
-		NodeSpeedlimit float64         `json:"node_speedlimit"`
-		NodeConnector  int             `json:"node_connector"`
-		TrafficRate    *float64        `json:"traffic_rate"`
+		NodeSpeedlimit flexFloat64     `json:"node_speedlimit"`
+		NodeConnector  flexInt         `json:"node_connector"`
+		TrafficRate    flexFloat64     `json:"traffic_rate"`
 		Server         string          `json:"server"`
 		Method         string          `json:"method"`
-		Sort           *int            `json:"sort"`
+		Sort           flexInt         `json:"sort"`
 		CustomConfig   json.RawMessage `json:"custom_config"`
 	} `json:"data"`
 }
@@ -168,30 +170,37 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("decode SSPanel node info: %w (body: %s)", err, truncateMsg(body))
 	}
-	if resp.Ret != 1 {
-		return nil, fmt.Errorf("SSPanel node info returned ret=%d", resp.Ret)
+	if resp.Ret.val != 1 {
+		return nil, fmt.Errorf("SSPanel node info returned ret=%d", resp.Ret.val)
 	}
 
 	rate := 1.0
-	if resp.Data.TrafficRate != nil && *resp.Data.TrafficRate >= 0 {
-		rate = *resp.Data.TrafficRate
+	if resp.Data.TrafficRate.set && resp.Data.TrafficRate.val >= 0 {
+		rate = resp.Data.TrafficRate.val
+	}
+	nodeSpeed := resp.Data.NodeSpeedlimit.val
+	nodeConn := resp.Data.NodeConnector.val
+	var sortPtr *int
+	if resp.Data.Sort.set {
+		sortVal := resp.Data.Sort.val
+		sortPtr = &sortVal
 	}
 	c.mu.Lock()
 	if newETag != "" {
 		c.nodeETag = newETag
 	}
 	c.lastNodeBody = append(c.lastNodeBody[:0], body...)
-	if c.nodeSpeed != resp.Data.NodeSpeedlimit || c.nodeConn != resp.Data.NodeConnector || c.nodeRate != rate {
+	if c.nodeSpeed != nodeSpeed || c.nodeConn != nodeConn || c.nodeRate != rate {
 		c.usersETag = ""
 		c.hasUsersHash = false
 	}
-	c.nodeSpeed = resp.Data.NodeSpeedlimit
-	c.nodeConn = resp.Data.NodeConnector
+	c.nodeSpeed = nodeSpeed
+	c.nodeConn = nodeConn
 	c.nodeRate = rate
 	c.mu.Unlock()
 
 	spec := &NodeSpec{
-		Protocol: sspanelProtocolFromSort(resp.Data.Sort, resp.Data.Method, c.cfg),
+		Protocol: sspanelProtocolFromSort(sortPtr, resp.Data.Method, c.cfg),
 		ListenIP: "0.0.0.0",
 		Network:  "tcp",
 		Cipher:   strings.ToLower(strings.TrimSpace(resp.Data.Method)),
@@ -302,7 +311,8 @@ func (c *SSPanelClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error) 
 	}
 
 	applyConfigProtocolOverrides(c.cfg, spec)
-	if spec.RealityPrivateKey != "" || c.cfg.IsRealityConfigured() {
+	// REALITY only applies to VLESS inbounds; a local `reality=true` must not hijack trojan/hy2/ss nodes.
+	if spec.Protocol == "vless" && (spec.RealityPrivateKey != "" || c.cfg.IsRealityConfigured()) {
 		spec.TLSMode = 2
 		if spec.RealityDest == "" && spec.ServerName != "" {
 			spec.RealityDest = formatRealityDest(spec.ServerName, 443)
@@ -433,13 +443,13 @@ func (c *SSPanelClient) fetchDetectRules(ctx context.Context) []string {
 				}
 			} else {
 				var resp struct {
-					Ret  int `json:"ret"`
+					Ret  flexInt `json:"ret"`
 					Data []struct {
-						Regex string `json:"regex"`
-						Type  int    `json:"type"`
+						Regex string  `json:"regex"`
+						Type  flexInt `json:"type"`
 					} `json:"data"`
 				}
-				if json.Unmarshal(body, &resp) == nil && resp.Ret == 1 {
+				if json.Unmarshal(body, &resp) == nil && resp.Ret.val == 1 {
 					var out []string
 					for _, r := range resp.Data {
 						if r.Regex != "" {
@@ -607,35 +617,21 @@ func parseMetronServerString(srv string, spec *NodeSpec) {
 }
 
 type sspanelUsersResp struct {
-	Ret  int `json:"ret"`
+	Ret  flexInt `json:"ret"`
 	Data []struct {
-		ID             int    `json:"id"`
-		UUID           string `json:"uuid"`
-		Passwd         string `json:"passwd"`
-		Enable         *int   `json:"enable"`
-		U              int64  `json:"u"`
-		D              int64  `json:"d"`
-		TransferEnable int64  `json:"transfer_enable"`
-		NodeSpeedlimit any    `json:"node_speedlimit"`
-		NodeConnector  any    `json:"node_connector"`
+		ID             flexInt     `json:"id"`
+		UUID           string      `json:"uuid"`
+		Passwd         string      `json:"passwd"`
+		Enable         flexBool    `json:"enable"`
+		U              flexInt64   `json:"u"`
+		D              flexInt64   `json:"d"`
+		TransferEnable flexInt64   `json:"transfer_enable"`
+		NodeSpeedlimit flexFloat64 `json:"node_speedlimit"`
+		NodeConnector  flexInt     `json:"node_connector"`
 		V2rayUser      *struct {
 			UUID string `json:"uuid"`
 		} `json:"v2ray_user"`
 	} `json:"data"`
-}
-
-func parseAnyFloat(v any) float64 {
-	switch x := v.(type) {
-	case float64:
-		return x
-	case int:
-		return float64(x)
-	case string:
-		f, _ := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f
-	default:
-		return 0
-	}
 }
 
 func (c *SSPanelClient) FetchUsers(ctx context.Context) ([]stats.SyncUserSpec, error) {
@@ -668,8 +664,8 @@ func (c *SSPanelClient) FetchUsers(ctx context.Context) ([]stats.SyncUserSpec, e
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("decode SSPanel users: %w (body: %s)", err, truncateMsg(body))
 	}
-	if resp.Ret != 1 {
-		return nil, fmt.Errorf("SSPanel users returned ret=%d", resp.Ret)
+	if resp.Ret.val != 1 {
+		return nil, fmt.Errorf("SSPanel users returned ret=%d", resp.Ret.val)
 	}
 	c.mu.Lock()
 	c.lastUsersHash = bodyHash
@@ -681,12 +677,12 @@ func (c *SSPanelClient) FetchUsers(ctx context.Context) ([]stats.SyncUserSpec, e
 
 	out := make([]stats.SyncUserSpec, 0, len(resp.Data))
 	for _, item := range resp.Data {
-		if item.Enable != nil && *item.Enable == 0 {
+		if item.Enable.set && !item.Enable.val {
 			continue
 		}
 		var remain int64 = -1
-		if item.TransferEnable > 0 {
-			rawRemain := item.TransferEnable - (item.U + item.D)
+		if item.TransferEnable.val > 0 {
+			rawRemain := item.TransferEnable.val - (item.U.val + item.D.val)
 			if rawRemain <= 0 {
 				continue
 			}
@@ -722,19 +718,19 @@ func (c *SSPanelClient) FetchUsers(ctx context.Context) ([]stats.SyncUserSpec, e
 		} else if altPass == cred {
 			altPass = ""
 		}
-		if item.ID <= 0 || cred == "" {
+		if item.ID.val <= 0 || cred == "" {
 			continue
 		}
-		mbps := parseAnyFloat(item.NodeSpeedlimit)
+		mbps := item.NodeSpeedlimit.val
 		if nodeSpeed > 0 && (mbps <= 0 || nodeSpeed < mbps) {
 			mbps = nodeSpeed
 		}
-		dev := parseAnyInt(item.NodeConnector)
+		dev := item.NodeConnector.val
 		if nodeConn > 0 && (dev <= 0 || nodeConn < dev) {
 			dev = nodeConn
 		}
 		out = append(out, stats.SyncUserSpec{
-			ID:          item.ID,
+			ID:          item.ID.val,
 			UUIDOrPass:  cred,
 			AltPasswd:   altPass,
 			SpeedLimit:  int64(mbps * 125000.0),
@@ -870,24 +866,27 @@ func (c *SSPanelClient) doPost(ctx context.Context, fullURL string, v any) error
 	}
 	req.Header.Set("User-Agent", "xoga/1.0")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
+	resp, err := doTrackedPost(c.http, req)
 	if err != nil {
-		return redactErr(err)
+		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := readPostAck(resp)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("POST %d: %s", resp.StatusCode, truncateMsg(body))
 	}
 	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
 		var ack struct {
-			Ret *int `json:"ret"`
+			Ret flexInt `json:"ret"`
 		}
 		if err := json.Unmarshal(trimmed, &ack); err != nil {
 			return fmt.Errorf("POST %d invalid JSON response: %w (body: %s)", resp.StatusCode, err, truncateMsg(body))
 		}
-		if ack.Ret != nil && *ack.Ret != 1 {
-			return fmt.Errorf("POST %d panel ret=%d: %s", resp.StatusCode, *ack.Ret, truncateMsg(body))
+		if ack.Ret.set && ack.Ret.val != 1 {
+			return fmt.Errorf("POST %d panel ret=%d: %s", resp.StatusCode, ack.Ret.val, truncateMsg(body))
 		}
 	}
 	return nil

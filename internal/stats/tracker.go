@@ -252,7 +252,15 @@ func (u *UserEntry) UpdateLimits(speedLimitBps int64, deviceLimit int, tcpLimit 
 	u.dyWhitelisted.Store(dyWhite)
 	if u.throttledUntil.Load() <= time.Now().Unix() {
 		u.Limiter.SetBytesPerSec(speedLimitBps)
+	} else if speedLimitBps > 0 && speedLimitBps < u.Limiter.BytesPerSec() {
+		// A dynamic penalty must never leave a user faster than a newly lowered panel base limit.
+		u.Limiter.SetBytesPerSec(speedLimitBps)
 	}
+}
+
+// activeSessions reports how many TCP/sub-stream, mux and UDP sessions still reference this entry.
+func (u *UserEntry) activeSessions() int32 {
+	return u.activeTCP.Load() + u.activeMux.Load() + u.activeUDP.Load()
 }
 
 func (u *UserEntry) AddUpload(n int64) {
@@ -496,13 +504,25 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 		return nil
 	}
 
+	redisAddedNew := false
 	if devLimit > 0 && redisLim != nil {
-		allowed, err := redisLim.CheckAndTouch(u.ID, ip.String(), devLimit, int(ttlSec))
+		allowed, addedNew, err := redisLim.checkAndTouch(u.ID, ip.String(), devLimit, int(ttlSec))
 		if err == nil && !allowed {
 			return ErrIPLimit
 		}
+		redisAddedNew = err == nil && addedNew
 	}
 
+	err := u.touchLocalIP(ip, now, ttlSec, devLimit)
+	if err != nil && redisAddedNew {
+		// Redis admitted (and ZADDed) this IP but the local/panel-wide view denied it: release the
+		// cluster slot again so a locally rejected device never occupies a Redis seat until expiry.
+		redisLim.Remove(u.ID, ip.String())
+	}
+	return err
+}
+
+func (u *UserEntry) touchLocalIP(ip netip.Addr, now, ttlSec int64, devLimit int) error {
 	u.ipMu.Lock()
 	defer u.ipMu.Unlock()
 
@@ -525,6 +545,11 @@ func (u *UserEntry) checkAndTouchIP(ip netip.Addr, ttlSec int64, redisLim *redis
 	if devLimit > 0 {
 		totalDistinct := len(u.activeIPs)
 		for rip := range u.remoteIPs {
+			if rip == ip {
+				// The connecting IP is already online elsewhere in the cluster: admitting it here does
+				// not add a new device, so never count it against itself.
+				continue
+			}
 			if _, localHas := u.activeIPs[rip]; !localHas {
 				totalDistinct++
 			}
@@ -608,6 +633,21 @@ type Tracker struct {
 	users          map[int]*UserEntry
 	retiredMu      sync.Mutex
 	retiredTraffic []TrafficDelta // final unpushed traffic harvested from expired/kicked users
+	// retiredUsers keeps kicked / credential-rotated entries alive until their in-flight relays have
+	// released every session, so bytes counted after DisableAndKick are still harvested and billed.
+	retiredUsers []retiredUser
+
+	lastDyTickNano atomic.Int64 // UnixNano of the previous TickDynamicSpeedLimit evaluation
+}
+
+// retiredUserMaxAge bounds how long a retired entry is retained when a leaked session counter
+// never drops to zero (so memory cannot grow without limit).
+const retiredUserMaxAge = 10 * time.Minute
+
+type retiredUser struct {
+	id      int
+	u       *UserEntry
+	retired time.Time
 }
 
 func NewTracker(cfg *config.Config) *Tracker {
@@ -721,6 +761,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 					}
 				}
 				t.users[sp.ID] = u
+				t.retireEntry(sp.ID, existing)
 				entries = append(entries, u)
 				updated++
 				continue
@@ -775,6 +816,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 				})
 			}
 			delete(t.users, id)
+			t.retireEntry(id, u)
 			removed++
 		}
 	}
@@ -786,6 +828,44 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 	return entries, added, updated, removed
 }
 
+// retireEntry keeps a replaced/removed entry around so traffic its closing relays still add after
+// DisableAndKick (in-flight copies finishing after the kick) is harvested instead of silently lost.
+func (t *Tracker) retireEntry(id int, u *UserEntry) {
+	if u == nil {
+		return
+	}
+	t.retiredMu.Lock()
+	t.retiredUsers = append(t.retiredUsers, retiredUser{id: id, u: u, retired: time.Now()})
+	t.retiredMu.Unlock()
+}
+
+// harvestRetiredLocked drains bytes from retired entries; entries with no remaining sessions (or older
+// than retiredUserMaxAge) are dropped after a final swap. Caller must hold t.retiredMu.
+func (t *Tracker) harvestRetiredLocked(batch []TrafficDelta, now time.Time) []TrafficDelta {
+	if len(t.retiredUsers) == 0 {
+		return batch
+	}
+	keep := t.retiredUsers[:0]
+	for _, r := range t.retiredUsers {
+		// Sample the session count BEFORE swapping: relays account bytes before releasing their session,
+		// so once no sessions remain, this swap observes every byte the entry will ever receive.
+		drained := r.u.activeSessions() <= 0 || now.Sub(r.retired) >= retiredUserMaxAge
+		up := r.u.upBytes.Swap(0)
+		down := r.u.downBytes.Swap(0)
+		if up+down > 0 {
+			batch = append(batch, TrafficDelta{UserID: r.id, Upload: up, Download: down})
+		}
+		if !drained {
+			keep = append(keep, r)
+		}
+	}
+	for i := len(keep); i < len(t.retiredUsers); i++ {
+		t.retiredUsers[i] = retiredUser{}
+	}
+	t.retiredUsers = keep
+	return batch
+}
+
 // HarvestTraffic atomically swaps out non-zero upload/download byte counters (including kicked users' final bytes).
 func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 	var batch []TrafficDelta
@@ -794,6 +874,7 @@ func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 		batch = append(batch, t.retiredTraffic...)
 		t.retiredTraffic = nil
 	}
+	batch = t.harvestRetiredLocked(batch, time.Now())
 	t.retiredMu.Unlock()
 
 	t.mu.RLock()
@@ -874,8 +955,14 @@ func (t *Tracker) ApplyRemoteAliveCounts(counts map[int]int) {
 	}
 }
 
-// TickDynamicSpeedLimit evaluates sliding 1-second throughput per user when dy_limit_enable=true.
+// TickDynamicSpeedLimit evaluates per-user throughput since the previous tick when dy_limit_enable=true.
+// The measured window uses the real elapsed time (not an assumed 1s), because the ticker shares a
+// select loop with panel syncs and ticks can be delayed or coalesced.
 func (t *Tracker) TickDynamicSpeedLimit() {
+	t.tickDynamicSpeedLimitAt(time.Now())
+}
+
+func (t *Tracker) tickDynamicSpeedLimitAt(nowT time.Time) {
 	if !t.cfg.DyLimitEnable {
 		return
 	}
@@ -886,13 +973,26 @@ func (t *Tracker) TickDynamicSpeedLimit() {
 	}
 	triggerSec := int32(t.cfg.DyLimitTriggerTime)
 	throttleDur := int64(t.cfg.DyLimitTime)
-	now := time.Now().Unix()
+	now := nowT.Unix()
+
+	// Elapsed window since the previous evaluation. Clamp to >= 1s so a coalesced tick arriving right
+	// after a delayed one can never inflate the measured rate; longer gaps count as several seconds.
+	elapsed := time.Second
+	if prev := t.lastDyTickNano.Swap(nowT.UnixNano()); prev > 0 {
+		if d := time.Duration(nowT.UnixNano() - prev); d > elapsed {
+			elapsed = d
+		}
+	}
+	windowSecs := int32(elapsed / time.Second)
+	if windowSecs < 1 {
+		windowSecs = 1
+	}
 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
 	for _, u := range t.users {
-		secBytes := u.winBytes.Swap(0)
+		winBytes := u.winBytes.Swap(0)
 		if u.dyWhitelisted.Load() {
 			continue
 		}
@@ -905,15 +1005,21 @@ func (t *Tracker) TickDynamicSpeedLimit() {
 			}
 			continue
 		}
-		if secBytes >= triggerBps {
-			cnt := u.overSpeedSec.Add(1)
+		bps := int64(float64(winBytes) / elapsed.Seconds())
+		if bps >= triggerBps {
+			cnt := u.overSpeedSec.Add(windowSecs)
 			if cnt >= triggerSec {
-				u.throttledUntil.Store(now + throttleDur)
 				u.overSpeedSec.Store(0)
-				u.Limiter.SetBytesPerSec(throttleBps)
+				penalty := throttleBps
+				if base := u.baseSpeedBps.Load(); base > 0 && base < penalty {
+					// The penalty must never raise a user above their (lower) panel base limit.
+					penalty = base
+				}
+				u.throttledUntil.Store(now + throttleDur)
+				u.Limiter.SetBytesPerSec(penalty)
 			}
-		} else if u.overSpeedSec.Load() > 0 {
-			u.overSpeedSec.Add(-1)
+		} else if cur := u.overSpeedSec.Load(); cur > 0 {
+			u.overSpeedSec.Store(max(cur-windowSecs, 0))
 		}
 	}
 }
@@ -1039,6 +1145,48 @@ func (r *redisIPLimiter) returnConn(rc *redisConn) {
 }
 
 func (r *redisIPLimiter) CheckAndTouch(userID int, ip string, maxIPs int, expirySec int) (bool, error) {
+	allowed, _, err := r.checkAndTouch(userID, ip, maxIPs, expirySec)
+	return allowed, err
+}
+
+// Remove best-effort ZREMs ip from the user's global online set (used when a later local check denies
+// an IP that Redis had just admitted).
+func (r *redisIPLimiter) Remove(userID int, ip string) {
+	if r == nil {
+		return
+	}
+	timer := time.NewTimer(1500 * time.Millisecond)
+	select {
+	case r.sem <- struct{}{}:
+		timer.Stop()
+		defer func() { <-r.sem }()
+	case <-timer.C:
+		return
+	}
+	key := fmt.Sprintf("xoga:ip:%d", userID)
+	for attempt := 0; attempt < 2; attempt++ {
+		var rc *redisConn
+		var err error
+		if attempt == 0 {
+			rc, err = r.borrowConn()
+		} else {
+			rc, err = r.dialConn()
+		}
+		if err != nil {
+			return
+		}
+		if err := rc.execZRem(key, ip); err != nil {
+			rc.close()
+			continue
+		}
+		r.returnConn(rc)
+		return
+	}
+}
+
+// checkAndTouch returns whether ip is admitted and whether this call newly ZADDed it (so callers can
+// roll the slot back if a subsequent local check rejects the connection).
+func (r *redisIPLimiter) checkAndTouch(userID int, ip string, maxIPs int, expirySec int) (bool, bool, error) {
 	// Bound total concurrent Redis handshakes without serializing all users behind a single mutex.
 	timer := time.NewTimer(1500 * time.Millisecond)
 	select {
@@ -1046,7 +1194,7 @@ func (r *redisIPLimiter) CheckAndTouch(userID int, ip string, maxIPs int, expiry
 		timer.Stop()
 		defer func() { <-r.sem }()
 	case <-timer.C:
-		return true, errors.New("redis ip limiter busy")
+		return true, false, errors.New("redis ip limiter busy")
 	}
 
 	key := fmt.Sprintf("xoga:ip:%d", userID)
@@ -1062,7 +1210,7 @@ func (r *redisIPLimiter) CheckAndTouch(userID int, ip string, maxIPs int, expiry
 			rc, err = r.dialConn()
 		}
 		if err != nil {
-			return true, err
+			return true, false, err
 		}
 		allowed, addedNew, err := rc.execPipeline(key, ip, maxIPs, expirySec)
 		if err != nil {
@@ -1082,16 +1230,16 @@ func (r *redisIPLimiter) CheckAndTouch(userID int, ip string, maxIPs int, expiry
 							fresh.close()
 						}
 					}
-					return false, nil
+					return false, false, nil
 				}
 			}
 			r.returnConn(rc)
-			return false, nil
+			return false, false, nil
 		}
 		r.returnConn(rc)
-		return true, nil
+		return true, addedNew, nil
 	}
-	return true, errors.New("redis pipeline failed after reconnect")
+	return true, false, errors.New("redis pipeline failed after reconnect")
 }
 
 func (rc *redisConn) execPipeline(key, ip string, maxIPs int, expirySec int) (allowed bool, addedNew bool, err error) {
@@ -1124,13 +1272,14 @@ func (rc *redisConn) execPipeline(key, ip string, maxIPs int, expirySec int) (al
 	if _, err := readRESPLine(rc.br); err != nil {
 		return true, false, err
 	}
+	addedNew = strings.TrimSpace(zaddLine) == ":1"
 	if strings.HasPrefix(cardLine, ":") {
 		cnt, _ := strconv.Atoi(strings.TrimSpace(cardLine[1:]))
 		if cnt > maxIPs {
-			return false, strings.TrimSpace(zaddLine) == ":1", nil
+			return false, addedNew, nil
 		}
 	}
-	return true, false, nil
+	return true, addedNew, nil
 }
 
 func (rc *redisConn) execZRem(key, ip string) error {
