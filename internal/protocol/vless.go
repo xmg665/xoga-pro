@@ -389,6 +389,122 @@ func vlessUDPSourceMatches(src, want netip.AddrPort) bool {
 	return src.Port() == want.Port() && src.Addr().Unmap().WithZone("") == want.Addr().Unmap().WithZone("")
 }
 
+const udpTargetCacheMaxEntries = 64
+
+var (
+	udpTargetCachePosTTL    = 30 * time.Second
+	udpTargetCacheNegTTL    = 3 * time.Second
+	udpInlineResolveTimeout = 2 * time.Second
+
+	errUDPTargetBlocked = errors.New("UDP target blocked by ACL policy")
+)
+
+type udpTargetCacheKey struct {
+	host string
+	port uint16
+}
+
+type udpTargetCacheEntry struct {
+	addr      *net.UDPAddr
+	route     acl.OutboundTarget
+	err       error
+	expiresAt int64 // UnixNano
+}
+
+// udpTargetCache is a lightweight bounded per-connection/per-loop cache mapping (host, port) to
+// resolved UDP address + ACL route decision so QUIC/gaming/DNS bursts avoid repeating ACL+DNS
+// lookups on every packet. Owned by a single packet-reader loop (not goroutine-safe).
+type udpTargetCache struct {
+	aclEng  *acl.Engine
+	entries map[udpTargetCacheKey]udpTargetCacheEntry
+}
+
+func (c *udpTargetCache) put(key udpTargetCacheKey, ent udpTargetCacheEntry, now int64) {
+	if c.entries == nil {
+		c.entries = make(map[udpTargetCacheKey]udpTargetCacheEntry, 8)
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= udpTargetCacheMaxEntries {
+		for k, v := range c.entries {
+			if now >= v.expiresAt {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= udpTargetCacheMaxEntries {
+			var oldestKey udpTargetCacheKey
+			var oldestExp int64
+			first := true
+			for k, v := range c.entries {
+				if first || v.expiresAt < oldestExp {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			if !first {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+	c.entries[key] = ent
+}
+
+func (s *Server) resolveUDPTargetCached(parentCtx context.Context, cache *udpTargetCache, host string, port uint16) (*net.UDPAddr, acl.OutboundTarget, error) {
+	aclEng := s.aclEng.Load()
+	now := time.Now().UnixNano()
+	key := udpTargetCacheKey{host: host, port: port}
+	if cache != nil {
+		if cache.aclEng != aclEng {
+			cache.aclEng = aclEng
+			clear(cache.entries)
+		} else if ent, ok := cache.entries[key]; ok && now < ent.expiresAt {
+			return ent.addr, ent.route, ent.err
+		}
+	}
+
+	var route acl.OutboundTarget
+	if aclEng != nil {
+		route = aclEng.DecideForNode(s.cfg.NodeID, host, port, "", "")
+	}
+	if route.Action == acl.ActionBlock {
+		if cache != nil {
+			cache.put(key, udpTargetCacheEntry{
+				route:     route,
+				err:       errUDPTargetBlocked,
+				expiresAt: now + int64(udpTargetCacheNegTTL),
+			}, now)
+		}
+		return nil, route, errUDPTargetBlocked
+	}
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	rctx, rcancel := context.WithTimeout(parentCtx, udpInlineResolveTimeout)
+	dstUDP, err := relay.ResolveUDPTargetForRoute(rctx, host, port, route, s.dnsRes)
+	rcancel()
+	if err != nil {
+		if parentCtx.Err() == nil && cache != nil {
+			endNow := time.Now().UnixNano()
+			cache.put(key, udpTargetCacheEntry{
+				route:     route,
+				err:       err,
+				expiresAt: endNow + int64(udpTargetCacheNegTTL),
+			}, endNow)
+		}
+		return nil, route, err
+	}
+
+	if cache != nil {
+		endNow := time.Now().UnixNano()
+		cache.put(key, udpTargetCacheEntry{
+			addr:      dstUDP,
+			route:     route,
+			expiresAt: endNow + int64(udpTargetCachePosTTL),
+		}, endNow)
+	}
+	return dstUDP, route, nil
+}
+
 type xudpSubSession struct {
 	pc       net.PacketConn
 	lastSeen atomic.Int64
@@ -442,6 +558,8 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 	sessions := make(map[xudpKey]*xudpSubSession)
 	lastDests := make(map[uint16]xudpDest)
 	tcpSessions := make(map[uint16]*muxTCPSubSession)
+	muxBudget := newMuxConnBudget()
+	var udpCache udpTargetCache
 	defer func() {
 		sessMu.Lock()
 		for _, us := range sessions {
@@ -558,11 +676,20 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 			}
 			tooMany := len(tcpSessions) >= 256
 			var tSub *muxTCPSubSession
+			subID := sid
 			if !tooMany {
 				if user.AcquireSubStream() != nil {
 					tooMany = true
 				} else {
-					tSub = newMuxTCPSubSession()
+					tSub = newMuxTCPSubSessionWithBudget(muxBudget)
+					tSub.setErrorAbortHook(func() {
+						tSub.sendEndFrame(subID, true, writeXUDP)
+						sessMu.Lock()
+						if tcpSessions != nil && tcpSessions[subID] == tSub {
+							delete(tcpSessions, subID)
+						}
+						sessMu.Unlock()
+					})
 					tcpSessions[sid] = tSub
 				}
 			}
@@ -574,7 +701,6 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 			if len(payload) > 0 {
 				tSub.enqueue(payload)
 			}
-			subID := sid
 			go s.runMuxTCPSubSession(subID, host, port, user, tSub, writeXUDP, touchMux, func() {
 				sessMu.Lock()
 				if tcpSessions != nil && tcpSessions[subID] == tSub {
@@ -625,14 +751,8 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 			continue
 		}
 
-		route := s.aclEng.Load().DecideForNode(s.cfg.NodeID, host, port, "", "")
-		if route.Action == acl.ActionBlock {
-			continue
-		}
-		rctx, rcancel := context.WithTimeout(context.Background(), 4*time.Second)
-		dstUDP, err := relay.ResolveUDPTargetForRoute(rctx, host, port, route, s.dnsRes)
+		dstUDP, route, err := s.resolveUDPTargetCached(context.Background(), &udpCache, host, port)
 		if err != nil {
-			rcancel()
 			continue
 		}
 		isIPv6 := dstUDP.IP.To4() == nil
@@ -641,25 +761,23 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 		sessMu.Lock()
 		if sessions == nil {
 			sessMu.Unlock()
-			rcancel()
 			return
 		}
 		us := sessions[key]
 		if us != nil {
 			us.lastSeen.Store(time.Now().UnixNano())
 			sessMu.Unlock()
-			rcancel()
 		} else {
 			if len(sessions) >= 256 {
 				sessMu.Unlock()
-				rcancel()
 				continue
 			}
 			sessMu.Unlock()
 
 			// Dial outbound UDP socket outside sessMu so slow SOCKS5 dials never stall other sub-sessions.
-			pc, derr := relay.DialUDPForRoute(rctx, route, isIPv6, s.dnsRes)
-			rcancel()
+			dctx, dcancel := context.WithTimeout(context.Background(), 4*time.Second)
+			pc, derr := relay.DialUDPForRoute(dctx, route, isIPv6, s.dnsRes)
+			dcancel()
 			if derr != nil {
 				continue
 			}
@@ -681,7 +799,9 @@ func (s *Server) handleVLESSMux(conn net.Conn, user *stats.UserEntry, flow strin
 				sessions[key] = us
 				sessMu.Unlock()
 
+				user.AcquireAsyncWork()
 				go func(k xudpKey, sub *xudpSubSession) {
+					defer user.ReleaseAsyncWork()
 					defer func() {
 						_ = sub.pc.Close()
 						sessMu.Lock()

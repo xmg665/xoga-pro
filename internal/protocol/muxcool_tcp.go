@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,10 +42,99 @@ type muxConnBudget struct {
 	used  atomic.Int64
 	max   int64
 	space chan struct{} // 1-slot wakeup signalled whenever any sub-stream drains
+
+	mu   sync.Mutex
+	subs map[*muxTCPSubSession]struct{}
 }
 
 func newMuxConnBudget() *muxConnBudget {
-	return &muxConnBudget{max: muxConnMaxQueuedBytes, space: make(chan struct{}, 1)}
+	return &muxConnBudget{
+		max:   muxConnMaxQueuedBytes,
+		space: make(chan struct{}, 1),
+		subs:  make(map[*muxTCPSubSession]struct{}),
+	}
+}
+
+func (b *muxConnBudget) register(sub *muxTCPSubSession) {
+	if b == nil || sub == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.subs == nil {
+		b.subs = make(map[*muxTCPSubSession]struct{})
+	}
+	b.subs[sub] = struct{}{}
+	b.mu.Unlock()
+}
+
+func (b *muxConnBudget) unregister(sub *muxTCPSubSession) {
+	if b == nil || sub == nil {
+		return
+	}
+	b.mu.Lock()
+	delete(b.subs, sub)
+	b.mu.Unlock()
+}
+
+// evictLargestFor aborts active sub-sessions holding the largest queued byte counts until enough
+// connection budget is freed to admit need bytes for caller. Returns true if caller itself was
+// aborted (because caller held the largest queue or no sibling freed enough space).
+func (b *muxConnBudget) evictLargestFor(caller *muxTCPSubSession, need int) (killedCaller bool) {
+	if b.used.Load()+int64(need) <= b.max {
+		return false
+	}
+	b.mu.Lock()
+	list := make([]*muxTCPSubSession, 0, len(b.subs))
+	for sub := range b.subs {
+		list = append(list, sub)
+	}
+	b.mu.Unlock()
+
+	type cand struct {
+		sub *muxTCPSubSession
+		q   int64
+	}
+	cands := make([]cand, 0, len(list))
+	for _, sub := range list {
+		if sub.aborted.Load() {
+			continue
+		}
+		if q := sub.queued.Load(); q > 0 {
+			cands = append(cands, cand{sub: sub, q: q})
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].q != cands[j].q {
+			return cands[i].q > cands[j].q
+		}
+		return cands[i].sub != caller && cands[j].sub == caller
+	})
+	if len(cands) == 0 {
+		if b.used.Load()+int64(need) <= b.max {
+			return false
+		}
+		caller.abortWithError()
+		return true
+	}
+	if cands[0].sub == caller {
+		caller.abortWithError()
+		return true
+	}
+	for _, c := range cands {
+		if b.used.Load()+int64(need) <= b.max {
+			return false
+		}
+		if c.sub == caller {
+			caller.abortWithError()
+			return true
+		}
+		c.sub.abortWithError()
+	}
+	if b.used.Load()+int64(need) <= b.max {
+		return false
+	}
+	caller.abortWithError()
+	return true
 }
 
 type muxTCPSubSession struct {
@@ -65,6 +155,11 @@ type muxTCPSubSession struct {
 
 	connMu sync.Mutex
 	remote net.Conn
+
+	hookMu      sync.Mutex
+	onErrAbort  func()
+	errHookOnce sync.Once
+	endOnce     sync.Once
 }
 
 func newMuxTCPSubSession() *muxTCPSubSession {
@@ -74,13 +169,36 @@ func newMuxTCPSubSession() *muxTCPSubSession {
 // newMuxTCPSubSessionWithBudget creates a sub-stream whose queued bytes are additionally charged
 // against the shared per-connection budget (nil disables the connection-level cap).
 func newMuxTCPSubSessionWithBudget(budget *muxConnBudget) *muxTCPSubSession {
-	return &muxTCPSubSession{
+	sub := &muxTCPSubSession{
 		txCh:     make(chan []byte, muxSubMaxQueuedFrames),
 		txDone:   make(chan struct{}),
 		maxBytes: muxSubMaxQueuedBytes,
 		space:    make(chan struct{}, 1),
 		budget:   budget,
 	}
+	if budget != nil {
+		budget.register(sub)
+	}
+	return sub
+}
+
+func (m *muxTCPSubSession) setErrorAbortHook(fn func()) {
+	m.hookMu.Lock()
+	m.onErrAbort = fn
+	alreadyErr := m.internalErr.Load() && m.aborted.Load()
+	m.hookMu.Unlock()
+	if alreadyErr && fn != nil {
+		m.errHookOnce.Do(fn)
+	}
+}
+
+func (m *muxTCPSubSession) sendEndFrame(sid uint16, isErr bool, writeFrame func([]byte) error) {
+	if writeFrame == nil {
+		return
+	}
+	m.endOnce.Do(func() {
+		_ = writeFrame(encodeMuxTCPEndFrame(sid, isErr))
+	})
 }
 
 // reserve charges n bytes against the sub-stream and connection budgets. Called with txMu held.
@@ -178,6 +296,16 @@ func (m *muxTCPSubSession) enqueue(data []byte) bool {
 		case <-m.txDone:
 			return false
 		case <-timer.C:
+			// If this sub-stream fits within its own byte and frame caps, it is stalled on the
+			// shared connection budget: evict the largest queued sub-stream(s) so wedged siblings
+			// cannot starve healthy sub-streams.
+			if m.budget != nil && m.queued.Load()+int64(len(cp)) <= m.maxBytes && len(m.txCh) < cap(m.txCh) {
+				if !m.budget.evictLargestFor(m, len(cp)) {
+					timer.Reset(muxEnqueueStall)
+					continue
+				}
+				return false
+			}
 			// No drain progress within the stall window: abort and report error to the client.
 			m.abortWithError()
 			return false
@@ -207,10 +335,19 @@ func (m *muxTCPSubSession) closeClientTx() {
 func (m *muxTCPSubSession) abortWithError() {
 	m.internalErr.Store(true)
 	m.abort()
+	m.hookMu.Lock()
+	fn := m.onErrAbort
+	m.hookMu.Unlock()
+	if fn != nil {
+		m.errHookOnce.Do(fn)
+	}
 }
 
 func (m *muxTCPSubSession) abort() {
 	if m.aborted.CompareAndSwap(false, true) {
+		if m.budget != nil {
+			m.budget.unregister(m)
+		}
 		m.closeClientTx()
 		m.connMu.Lock()
 		rc := m.remote
@@ -269,6 +406,8 @@ func (s *Server) runMuxTCPSubSession(
 	onActivity func(),
 	onDone func(),
 ) {
+	user.AcquireAsyncWork()
+	defer user.ReleaseAsyncWork()
 	defer func() {
 		user.ReleaseSubStream()
 		sub.abort()
@@ -276,13 +415,13 @@ func (s *Server) runMuxTCPSubSession(
 	}()
 
 	if user == nil || user.IsDisabled() {
-		_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+		sub.sendEndFrame(sid, true, writeFrame)
 		return
 	}
 
 	aclEng := s.aclEng.Load()
 	if aclEng.IsPortForbidden(destPort) {
-		_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+		sub.sendEndFrame(sid, true, writeFrame)
 		return
 	}
 
@@ -304,12 +443,12 @@ func (s *Server) runMuxTCPSubSession(
 	effectiveHost := s.resolveEffectiveHost(aclEng, destHost, sn.Domain)
 	route := aclEng.DecideForNode(s.cfg.NodeID, effectiveHost, destPort, sn.Domain, sn.Protocol)
 	if route.Action == acl.ActionBlock {
-		_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+		sub.sendEndFrame(sid, true, writeFrame)
 		return
 	}
 	if sub.aborted.Load() {
 		if sub.internalErr.Load() {
-			_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+			sub.sendEndFrame(sid, true, writeFrame)
 		}
 		return
 	}
@@ -318,7 +457,7 @@ func (s *Server) runMuxTCPSubSession(
 	remoteConn, err := relay.DialOutbound(dialCtx, effectiveHost, destPort, route, s.dnsRes, 10*time.Second)
 	cancel()
 	if err != nil {
-		_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+		sub.sendEndFrame(sid, true, writeFrame)
 		return
 	}
 
@@ -327,7 +466,7 @@ func (s *Server) runMuxTCPSubSession(
 		sub.connMu.Unlock()
 		_ = remoteConn.Close()
 		if sub.internalErr.Load() {
-			_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+			sub.sendEndFrame(sid, true, writeFrame)
 		}
 		return
 	}
@@ -347,7 +486,9 @@ func (s *Server) runMuxTCPSubSession(
 	}
 
 	// Upload writer goroutine: drains firstChunk + sub.txCh -> remoteConn
+	user.AcquireAsyncWork()
 	go func() {
+		defer user.ReleaseAsyncWork()
 		writeRemote := func(chunk []byte) bool {
 			if len(chunk) == 0 {
 				return true
@@ -393,7 +534,7 @@ func (s *Server) runMuxTCPSubSession(
 	for {
 		if user.IsDisabled() || sub.aborted.Load() {
 			if sub.internalErr.Load() {
-				_ = writeFrame(encodeMuxTCPEndFrame(sid, true))
+				sub.sendEndFrame(sid, true, writeFrame)
 			}
 			return
 		}
@@ -419,7 +560,7 @@ func (s *Server) runMuxTCPSubSession(
 				continue
 			}
 			isErr := (rerr != io.EOF && !sub.aborted.Load()) || sub.internalErr.Load()
-			_ = writeFrame(encodeMuxTCPEndFrame(sid, isErr))
+			sub.sendEndFrame(sid, isErr, writeFrame)
 			return
 		}
 	}
