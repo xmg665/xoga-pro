@@ -8,10 +8,12 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG VERSION=1.3.6
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
 RUN VER="${VERSION#v}" && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
-    -ldflags="-s -w -X github.com/xmg665/xoga/internal/version.Version=${VER}" \
+    -ldflags="-s -w -X github.com/xmg665/xoga/internal/version.Version=${VER} -X github.com/xmg665/xoga/internal/version.Commit=${COMMIT} -X github.com/xmg665/xoga/internal/version.BuildTime=${BUILD_TIME}" \
     -o /out/xoga ./cmd/xoga
 
 FROM alpine:3.21

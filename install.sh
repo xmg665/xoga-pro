@@ -23,14 +23,14 @@ else
     release="debian"
 fi
 
-arch=$(uname -m)
-if [[ $arch == "x86_64" || $arch == "x64" || $arch == "amd64" ]]; then
+raw_arch="$(uname -m)"
+if [[ "${raw_arch}" == "x86_64" || "${raw_arch}" == "x64" || "${raw_arch}" == "amd64" ]]; then
     arch="amd64"
-elif [[ $arch == "aarch64" || $arch == "arm64" ]]; then
+elif [[ "${raw_arch}" == "aarch64" || "${raw_arch}" == "arm64" ]]; then
     arch="arm64"
 else
-    arch="amd64"
-    echo -e "${yellow}未识别架构 $(uname -m)，默认使用: ${arch}${plain}"
+    echo -e "${red}错误：不支持的系统架构 ${raw_arch} (仅支持 x86_64/amd64 与 aarch64/arm64)${plain}"
+    exit 1
 fi
 
 echo "系统架构: ${arch}"
@@ -69,7 +69,7 @@ install_xoga() {
         echo -e "${green}开始下载并安装 xoga 最新版...${plain}"
         url="https://github.com/${REPO}/releases/latest/download/xoga-linux-${arch}.tar.gz"
     else
-        target_ver="${target_ver#v}"
+        target_ver="${target_ver#[vV]}"
         echo -e "${green}开始下载并安装 xoga v${target_ver}...${plain}"
         url="https://github.com/${REPO}/releases/download/v${target_ver}/xoga-linux-${arch}.tar.gz"
     fi
@@ -87,7 +87,7 @@ install_xoga() {
         exit 1
     fi
 
-    if ! tar -xzf "${tmp_tar}" -C "${tmp_stage}"; then
+    if ! tar --no-same-owner --no-same-permissions -xzf "${tmp_tar}" -C "${tmp_stage}"; then
         echo -e "${red}安装包解压校验失败，已中止安装以保护现有运行环境${plain}"
         exit 1
     fi
@@ -95,11 +95,17 @@ install_xoga() {
 
     # Support archives packed either flat or with top-level xoga/ directory
     if [[ -d "${tmp_stage}/xoga" && -f "${tmp_stage}/xoga/xoga" ]]; then
-        mv "${tmp_stage}/xoga/"* "${tmp_stage}/"
-        rmdir "${tmp_stage}/xoga" 2>/dev/null || true
+        mv "${tmp_stage}/xoga" "${tmp_stage}/xoga.dir"
+        mv "${tmp_stage}/xoga.dir/"* "${tmp_stage}/"
+        rmdir "${tmp_stage}/xoga.dir" 2>/dev/null || rm -rf "${tmp_stage}/xoga.dir"
     fi
     if [[ ! -f "${tmp_stage}/xoga" ]]; then
         echo -e "${red}安装包内未找到 xoga 可执行文件${plain}"
+        exit 1
+    fi
+    chmod +x "${tmp_stage}/xoga"
+    if ! "${tmp_stage}/xoga" version >/dev/null 2>&1; then
+        echo -e "${red}下载的 xoga 可执行文件无法在当前系统正常运行，已中止安装以保护现有服务${plain}"
         exit 1
     fi
 
@@ -109,13 +115,17 @@ install_xoga() {
     fi
     local was_default_active=0
     local was_default_enabled=0
-    systemctl is-active --quiet xoga 2>/dev/null && was_default_active=1
+    local default_state
+    default_state="$(systemctl is-active xoga 2>/dev/null || true)"
+    if [[ "${default_state}" == "active" || "${default_state}" == "activating" || "${default_state}" == "reloading" ]]; then
+        was_default_active=1
+    fi
     systemctl is-enabled --quiet xoga 2>/dev/null && was_default_enabled=1
 
     local active_tpl_units=()
     while IFS= read -r u; do
         [[ -n "${u}" ]] && active_tpl_units+=("${u}")
-    done < <(systemctl list-units --type=service --state=active 'xoga@*.service' --no-legend --plain 2>/dev/null | awk '{print $1}')
+    done < <(systemctl list-units --type=service --state=active,activating,reloading 'xoga@*.service' --no-legend --plain 2>/dev/null | awk '{print $1}')
 
     systemctl stop xoga >/dev/null 2>&1 || true
     for u in "${active_tpl_units[@]}"; do
@@ -155,9 +165,9 @@ install_xoga() {
 
     if [[ ! -f /etc/xoga/xoga.conf && ${is_upgrade} -eq 0 ]]; then
         cp /usr/local/xoga/xoga.conf /etc/xoga/xoga.conf
-        chmod 640 /etc/xoga/xoga.conf
+        chmod 600 /etc/xoga/xoga.conf
         echo -e "${yellow}首次全新安装，已生成默认配置 /etc/xoga/xoga.conf${plain}"
-    elif [[ ${was_default_active} -eq 1 && -f /etc/xoga/xoga.conf ]]; then
+    elif [[ ${was_default_active} -eq 1 && -f /etc/xoga/xoga.conf && ${#configs[@]} -eq 0 ]]; then
         systemctl restart xoga
         sleep 1
         if check_status; then
@@ -165,7 +175,7 @@ install_xoga() {
         else
             echo -e "${yellow}xoga 暂未就绪，请检查配置或运行 xoga log 查看详情${plain}"
         fi
-    elif [[ ${#active_tpl_units[@]} -gt 0 ]]; then
+    elif [[ ${#active_tpl_units[@]} -gt 0 && ${#configs[@]} -eq 0 ]]; then
         echo -e "${green}已自动重启 ${#active_tpl_units[@]} 个多开实例服务${plain}"
     fi
 
@@ -197,23 +207,42 @@ version_arg=""
 configs=()
 for arg in "$@"; do
     if [[ "${arg}" == *"="* ]]; then
+        if [[ -z "${arg%%=*}" ]]; then
+            echo -e "${red}错误：无效配置参数 ${arg} (配置键名不能为空)${plain}"
+            exit 1
+        fi
         configs+=("${arg}")
     elif [[ -z "${version_arg}" ]]; then
         version_arg="${arg}"
+    else
+        echo -e "${red}错误：无法识别的参数 ${arg} (用法: bash install.sh [版本号] [k1=v1 ...])${plain}"
+        exit 1
     fi
 done
+
+if [[ -n "${version_arg}" ]]; then
+    if [[ ! "${version_arg}" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$ ]]; then
+        echo -e "${red}错误：无效版本号 ${version_arg} (示例: v1.3.6 或 1.3.6)${plain}"
+        echo "用法: bash install.sh [版本号] [k1=v1 k2=v2 ...]"
+        exit 1
+    fi
+fi
 
 install_base
 install_xoga "${version_arg}"
 
 if [[ ${#configs[@]} -gt 0 ]]; then
     echo -e "${green}正在写入命令行配置参数...${plain}"
-    /usr/bin/xoga config "${configs[@]}"
+    if ! /usr/bin/xoga config "${configs[@]}"; then
+        echo -e "${red}配置参数写入失败，已中止启动${plain}"
+        exit 1
+    fi
     systemctl restart xoga
     sleep 1
     if check_status; then
         echo -e "${green}xoga 启动成功！${plain}"
     else
         echo -e "${red}xoga 启动异常，请执行 xoga log 查看详细日志${plain}"
+        exit 1
     fi
 fi

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -37,6 +38,10 @@ func main() {
 		os.Exit(runDaemon(runArgs))
 	}
 	if len(args) == 0 && isEnvDaemonMode() {
+		if isTruthyEnv("IS_DOCKER") && os.Getpid() != 1 && !isTruthyEnv("XOGA_DAEMON") {
+			cli.RunInteractiveMenu()
+			os.Exit(0)
+		}
 		os.Exit(runDaemon(nil))
 	}
 
@@ -44,14 +49,41 @@ func main() {
 	os.Exit(cli.RunCommand(args))
 }
 
-func isEnvDaemonMode() bool {
-	for _, k := range []string{"IS_DOCKER", "XOGA_DAEMON"} {
-		v := strings.ToLower(strings.TrimSpace(os.Getenv(k)))
-		if v == "1" || v == "true" || v == "yes" {
-			return true
-		}
+func isTruthyEnv(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
-	return false
+}
+
+func isEnvDaemonMode() bool {
+	return isTruthyEnv("IS_DOCKER") || isTruthyEnv("XOGA_DAEMON")
+}
+
+func seedDockerDefaultRules(targetDir, sogaDir, defaultsDir string) {
+	if st, err := os.Stat(defaultsDir); err != nil || !st.IsDir() {
+		return
+	}
+	_ = os.MkdirAll(targetDir, 0755)
+	for _, name := range []string{"routes.toml", "dns.yml", "blockList", "whiteList"} {
+		dst := filepath.Join(targetDir, name)
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		if sogaDir != "" {
+			if _, err := os.Stat(filepath.Join(sogaDir, name)); err == nil {
+				continue
+			}
+		}
+		src := filepath.Join(defaultsDir, name)
+		data, err := os.ReadFile(src)
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(dst, data, 0644)
+	}
 }
 
 func runDaemon(args []string) int {
@@ -59,6 +91,10 @@ func runDaemon(args []string) int {
 	confPath := fs.String("c", config.DefaultConfigPath, "Path to configuration file")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	if isTruthyEnv("IS_DOCKER") && os.Getpid() == 1 && *confPath == config.DefaultConfigPath {
+		seedDockerDefaultRules(config.DefaultConfigDir, "/etc/soga", "/usr/local/xoga/defaults")
 	}
 
 	cfg, err := config.LoadWithEnv(*confPath)

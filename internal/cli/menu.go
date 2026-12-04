@@ -11,8 +11,10 @@ import (
 
 // RunInteractiveMenu provides an interactive terminal management menu matching soga / soga-cmd.
 func RunInteractiveMenu() {
-	reader := bufio.NewReader(os.Stdin)
+	runInteractiveMenu(bufio.NewReader(os.Stdin))
+}
 
+func runInteractiveMenu(reader *bufio.Reader) {
 	for {
 		fmt.Printf("\n  %sxoga 高性能低内存节点后端管理面板%s (%s)\n", ansiGreen, ansiPlain, version.Summary())
 		fmt.Println("  ──────────────────────────────────────────────")
@@ -53,7 +55,8 @@ func RunInteractiveMenu() {
 			}
 			RunOnlineUpdate(ver)
 		case "2":
-			if RunUninstall(false) == 0 {
+			uninstalled, _ := RunUninstallWithReader(reader)
+			if uninstalled {
 				return
 			}
 		case "3":
@@ -125,13 +128,17 @@ func RunInteractiveMenu() {
 			if !ok {
 				return
 			}
-			_ = LifecycleAction("enable", inst)
+			if err := LifecycleAction("enable", inst); err != nil {
+				fmt.Printf("%s%v%s\n", ansiRed, err, ansiPlain)
+			}
 		case "11":
 			inst, ok := promptInstance(reader)
 			if !ok {
 				return
 			}
-			_ = LifecycleAction("disable", inst)
+			if err := LifecycleAction("disable", inst); err != nil {
+				fmt.Printf("%s%v%s\n", ansiRed, err, ansiPlain)
+			}
 		case "12":
 			fmt.Println(version.Summary())
 		default:

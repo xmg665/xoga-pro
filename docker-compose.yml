@@ -17,7 +17,9 @@ services:
       - node_id=851
       - webapi_url=https://panel.example.com/
       - webapi_key=your_panel_key
-      - proxy_protocol=true
+      # 如需开启 PROXY protocol，请将 proxy_protocol 设为 true 并显式配置受信任的中转 IP/CIDR
+      - proxy_protocol=false
+      # - proxy_protocol_trusted_cidrs=203.0.113.10/32,10.0.0.0/8
       - v2ray_reduce_memory=true
     volumes:
       # 既可挂载到 /etc/xoga/routes.toml，也完全兼容原 soga 的 /etc/soga/routes.toml 路径

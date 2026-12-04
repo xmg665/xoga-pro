@@ -182,6 +182,7 @@ func Load(path string) (*Config, error) {
 	cfg.DNSConfigPath = filepath.Join(baseDir, "dns.yml")
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -194,13 +195,7 @@ func Load(path string) (*Config, error) {
 			continue
 		}
 		key := strings.TrimSpace(line[:eq])
-		val := strings.TrimSpace(line[eq+1:])
-		// Strip inline comments unless inside quotes
-		if strings.HasPrefix(val, "\"") && strings.HasSuffix(val, "\"") && len(val) >= 2 {
-			val = val[1 : len(val)-1]
-		} else if idx := strings.Index(val, " #"); idx >= 0 {
-			val = strings.TrimSpace(val[:idx])
-		}
+		val := parseConfigValue(line[eq+1:])
 		cfg.ApplyKV(key, val)
 	}
 	if err := scanner.Err(); err != nil {
@@ -253,7 +248,7 @@ func (c *Config) ApplyKV(key, val string) {
 	case "force_close_ssl":
 		c.ForceCloseSSL = parseBool(val, false)
 	case "proxy_protocol":
-		c.ProxyProtocol = parseBool(val, false)
+		c.ProxyProtocol = parseBool(val, false) || c.ForceProxyProtocol
 	case "udp_proxy_protocol":
 		c.UDPProxyProtocol = parseBool(val, false)
 	case "trust_forwarded_ip":
@@ -695,11 +690,169 @@ func (c *Config) IsRealityConfigured() bool {
 	return c.Reality || st == "reality" || st == "vless-reality"
 }
 
+// parseConfigValue parses an INI value, supporting matching "..." or '...' quotes
+// before stripping trailing inline # comments (including " #" and "\t#").
+func parseConfigValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var b strings.Builder
+		for i := 1; i < len(trimmed); i++ {
+			ch := trimmed[i]
+			if ch == '\\' && i+1 < len(trimmed) {
+				next := trimmed[i+1]
+				if next == '"' || next == '\\' {
+					b.WriteByte(next)
+				} else {
+					b.WriteByte('\\')
+					b.WriteByte(next)
+				}
+				i++
+				continue
+			}
+			if ch == '"' {
+				tail := strings.TrimSpace(trimmed[i+1:])
+				if tail == "" || strings.HasPrefix(tail, "#") || strings.HasPrefix(tail, ";") {
+					return b.String()
+				}
+				break
+			}
+			b.WriteByte(ch)
+		}
+	} else if trimmed[0] == '\'' {
+		for i := 1; i < len(trimmed); i++ {
+			if trimmed[i] == '\'' {
+				tail := strings.TrimSpace(trimmed[i+1:])
+				if tail == "" || strings.HasPrefix(tail, "#") || strings.HasPrefix(tail, ";") {
+					return trimmed[1:i]
+				}
+				break
+			}
+		}
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		return ""
+	}
+	for i := 1; i < len(trimmed); i++ {
+		if trimmed[i] == '#' && (trimmed[i-1] == ' ' || trimmed[i-1] == '\t') {
+			return strings.TrimSpace(trimmed[:i])
+		}
+	}
+	return trimmed
+}
+
+func formatConfigValue(val string) string {
+	if val == "" {
+		return ""
+	}
+	needsQuote := strings.ContainsRune(val, '#') ||
+		strings.TrimSpace(val) != val ||
+		strings.ContainsAny(val, "\"'")
+	if !needsQuote {
+		return val
+	}
+	var b strings.Builder
+	b.Grow(len(val) + 4)
+	b.WriteByte('"')
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		if ch == '\\' || ch == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func canonicalConfigKey(key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "webapi_key", "webapi_mukey":
+		return "webapi_key"
+	case "forwarded_ip_header", "trusted_proxy_header":
+		return "forwarded_ip_header"
+	case "redis_ip_limit_enable", "redis_enable":
+		return "redis_ip_limit_enable"
+	case "redis_ip_limit_addr", "redis_addr":
+		return "redis_ip_limit_addr"
+	case "redis_ip_limit_password", "redis_password":
+		return "redis_ip_limit_password"
+	case "redis_ip_limit_db", "redis_db":
+		return "redis_ip_limit_db"
+	case "redis_ip_limit_tls", "redis_tls":
+		return "redis_ip_limit_tls"
+	case "redis_ip_limit_expiry", "conn_limit_expiry":
+		return "redis_ip_limit_expiry"
+	case "device_limit_enable", "conn_limit_enable", "ip_limit_enable":
+		return "device_limit_enable"
+	case "reality", "enable_reality":
+		return "reality"
+	case "reality_dest", "dest":
+		return "reality_dest"
+	case "reality_private_key", "private_key":
+		return "reality_private_key"
+	case "reality_short_ids", "reality_short_id", "short_id", "short_ids":
+		return "reality_short_ids"
+	case "reality_server_names", "server_names":
+		return "reality_server_names"
+	case "hy2_obfs", "obfs":
+		return "hy2_obfs"
+	case "hy2_obfs_password", "obfs_password":
+		return "hy2_obfs_password"
+	case "hy2_up_mbps", "up_mbps":
+		return "hy2_up_mbps"
+	case "hy2_down_mbps", "down_mbps":
+		return "hy2_down_mbps"
+	case "hy2_ignore_client_bandwidth", "ignore_client_bandwidth":
+		return "hy2_ignore_client_bandwidth"
+	case "anytls_padding_scheme", "padding_scheme":
+		return "anytls_padding_scheme"
+	case "dns_file", "dns_config_file":
+		return "dns_file"
+	default:
+		return k
+	}
+}
+
 // UpdateFile updates or appends k=v pairs in-place while preserving comments and layout,
 // matching `soga config k1=v1 k2=v2` behavior.
 func UpdateFile(path string, pairs []string) ([]string, error) {
+	type parsedPair struct {
+		key       string
+		canonKey  string
+		formatted string
+	}
+	parsed := make([]parsedPair, 0, len(pairs))
+	for _, kv := range pairs {
+		if strings.ContainsAny(kv, "\r\n") {
+			return nil, errors.New("invalid config entry: newline characters are not allowed")
+		}
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			return nil, fmt.Errorf("invalid config entry %q: expected key=value", kv)
+		}
+		key := strings.TrimSpace(kv[:eq])
+		if key == "" || strings.HasPrefix(key, "#") || strings.HasPrefix(key, ";") || strings.ContainsAny(key, " \t") {
+			return nil, fmt.Errorf("invalid config key %q", key)
+		}
+		val := kv[eq+1:]
+		parsed = append(parsed, parsedPair{
+			key:       key,
+			canonKey:  canonicalConfigKey(key),
+			formatted: formatConfigValue(val),
+		})
+	}
+
+	targetPath := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		targetPath = resolved
+	}
+
 	var existingLines []string
-	if data, err := os.ReadFile(path); err == nil {
+	if data, err := os.ReadFile(targetPath); err == nil {
 		raw := strings.ReplaceAll(string(data), "\r\n", "\n")
 		existingLines = strings.Split(raw, "\n")
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -709,17 +862,8 @@ func UpdateFile(path string, pairs []string) ([]string, error) {
 	}
 
 	var applied []string
-	for _, kv := range pairs {
-		eq := strings.IndexByte(kv, '=')
-		if eq <= 0 {
-			continue
-		}
-		key := strings.TrimSpace(kv[:eq])
-		val := kv[eq+1:]
-		if key == "" {
-			continue
-		}
-		replaced := false
+	for _, p := range parsed {
+		var matches []int
 		for i, line := range existingLines {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
@@ -730,28 +874,72 @@ func UpdateFile(path string, pairs []string) ([]string, error) {
 				continue
 			}
 			lkey := strings.TrimSpace(trimmed[:leq])
-			if strings.EqualFold(lkey, key) {
-				existingLines[i] = key + "=" + val
-				replaced = true
-				break
+			if canonicalConfigKey(lkey) == p.canonKey {
+				matches = append(matches, i)
 			}
 		}
-		if !replaced {
-			existingLines = append(existingLines, key+"="+val)
+		newLine := p.key + "=" + p.formatted
+		if len(matches) == 0 {
+			if len(existingLines) > 0 && existingLines[len(existingLines)-1] == "" {
+				existingLines[len(existingLines)-1] = newLine
+				existingLines = append(existingLines, "")
+			} else {
+				existingLines = append(existingLines, newLine)
+			}
+		} else {
+			activeIdx := matches[len(matches)-1]
+			existingLines[activeIdx] = newLine
+			for j := len(matches) - 2; j >= 0; j-- {
+				dupIdx := matches[j]
+				existingLines = append(existingLines[:dupIdx], existingLines[dupIdx+1:]...)
+			}
 		}
-		applied = append(applied, key+"="+val)
+		applied = append(applied, newLine)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	perm := os.FileMode(0600)
+	if st, err := os.Stat(targetPath); err == nil {
+		perm = st.Mode().Perm()
+	}
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
 	out := strings.Join(existingLines, "\n")
 	if !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	if err := os.WriteFile(path, []byte(out), 0640); err != nil {
+
+	tmpFile, err := os.CreateTemp(dir, ".xoga-conf-*.tmp")
+	if err != nil {
 		return nil, err
 	}
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if _, err := tmpFile.Write([]byte(out)); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return nil, err
+	}
+	cleanup = false
 	return applied, nil
 }
 
@@ -815,6 +1003,8 @@ node_speed_limit=0
 check_interval=60
 submit_interval=60
 forbidden_bit_torrent=true
+# 封禁高危出站端口 (默认封禁 SMTP 25 防垃圾邮件投诉)
+forbidden_ports=25
 # 禁止用户访问内网/本机/云元数据等保留地址 (默认 true；确需访问内网时设为 false 或使用 whiteList)
 ban_private_ip=true
 default_dns=
