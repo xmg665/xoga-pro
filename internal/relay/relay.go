@@ -58,12 +58,20 @@ func PipeBidirectional(
 	// Upload: client -> remote (1 child goroutine)
 	go func() {
 		defer close(uploadDone)
-		copyOneWay(remoteConn, clientConn, user, nodeLim, true, idleTimeout, enableZeroCopy, &abortUpload, &uploadPeerDone, &lastActive)
+		upErr := copyOneWay(remoteConn, clientConn, user, nodeLim, true, idleTimeout, enableZeroCopy, &abortUpload, &uploadPeerDone, &lastActive)
 		if user != nil && user.IsDisabled() {
 			// User was disabled/kicked mid-stream -> immediately sever remoteConn too so download never lingers!
 			abortDownload.Store(true)
 			_ = remoteConn.Close()
 			_ = clientConn.Close()
+			return
+		}
+		if upErr != nil && !abortUpload.Load() {
+			// Upload died with a hard (non-EOF) error such as client RST or a failed write to remote:
+			// the stream is broken, so stop the download promptly instead of letting it linger
+			// until the remote closes or the idle timeout fires.
+			abortDownload.Store(true)
+			_ = remoteConn.SetReadDeadline(time.Now())
 			return
 		}
 		if !tryHalfCloseWrite(remoteConn) {
@@ -75,7 +83,7 @@ func PipeBidirectional(
 	}()
 
 	// Download: remote -> client (inline on current goroutine -> eliminates 1 goroutine + 4-8 KiB stack per connection!)
-	copyOneWay(clientConn, remoteConn, user, nodeLim, false, idleTimeout, enableZeroCopy, &abortDownload, &downloadPeerDone, &lastActive)
+	_ = copyOneWay(clientConn, remoteConn, user, nodeLim, false, idleTimeout, enableZeroCopy, &abortDownload, &downloadPeerDone, &lastActive)
 	if user != nil && user.IsDisabled() {
 		abortUpload.Store(true)
 		_ = clientConn.Close()
@@ -116,6 +124,23 @@ func isStreamStillActive(lastActive *atomic.Int64, effIdle time.Duration) bool {
 	return time.Since(time.Unix(0, lastActive.Load())) < effIdle
 }
 
+// isHardCopyErr reports whether a copy loop ended because of a genuine stream failure rather than
+// a clean EOF / peer FIN inside a framed protocol, a local close, or an idle timeout (idle
+// timeouts are already shared across both directions).
+func isHardCopyErr(err error) bool {
+	var sw *stalledWriteError
+	if errors.As(err, &sw) {
+		return true
+	}
+	return err != nil &&
+		!errors.Is(err, io.EOF) &&
+		!errors.Is(err, io.ErrUnexpectedEOF) &&
+		!errors.Is(err, net.ErrClosed) &&
+		!isNetTimeout(err)
+}
+
+// copyOneWay relays src -> dst until EOF, error, idle timeout or peer abort. It returns a non-nil
+// error only for hard failures (see isHardCopyErr); clean EOF, idle expiry and aborts return nil.
 func copyOneWay(
 	dst net.Conn,
 	src net.Conn,
@@ -127,7 +152,7 @@ func copyOneWay(
 	abortPeer *atomic.Bool,
 	peerDone *atomic.Bool,
 	lastActive *atomic.Int64,
-) {
+) error {
 	srcTCP, srcIsTCP := unwrapTCP(src)
 
 	// Fast-path 1: kernel splice(2) on Linux when both ends are raw *net.TCPConn and no token-bucket throttle is active.
@@ -137,7 +162,7 @@ func copyOneWay(
 		if dstTCP, ok1 := unwrapTCP(dst); ok1 {
 			for {
 				if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
-					return
+					return nil
 				}
 				if (user != nil && user.EffectiveLimiter() != nil) || !nodeLim.IsUnlimited() {
 					// Dynamic or panel rate limit became active -> seamlessly drop down to throttled path!
@@ -152,11 +177,12 @@ func copyOneWay(
 					spliceSlice = effIdle
 				}
 				now := time.Now()
+				writeDeadline := now.Add(effIdle + 15*time.Second)
 				_ = srcTCP.SetReadDeadline(now.Add(spliceSlice))
-				_ = dstTCP.SetWriteDeadline(now.Add(effIdle + 15*time.Second))
+				_ = dstTCP.SetWriteDeadline(writeDeadline)
 				if abortPeer != nil && abortPeer.Load() {
 					_ = srcTCP.SetReadDeadline(now)
-					return
+					return nil
 				}
 				n, err := dstTCP.ReadFrom(io.LimitReader(srcTCP, spliceChunkSize))
 				if n > 0 {
@@ -173,17 +199,30 @@ func copyOneWay(
 				}
 				if err == nil {
 					if n == 0 {
-						return
+						return nil
 					}
 					continue
 				}
-				if isNetTimeout(err) && time.Since(now) < effIdle+10*time.Second {
+				if spliceTimeoutIsReadSide(err, writeDeadline, time.Now()) {
+					// Only the read-side idle slice expired: nothing was left in the splice pipe
+					// (splice drains src into the pipe only when data is readable), so it is safe to
+					// keep going while the stream is active in either direction.
 					effIdleNow := effectiveIdle(idleTimeout, peerDone)
 					if n > 0 || isStreamStillActive(lastActive, effIdleNow) {
 						continue
 					}
+					return nil
 				}
-				return
+				// Write-side timeout (dst stalled past its deadline) or any other error: bytes already
+				// drained from src into the kernel pipe may have been discarded, so the stream can no
+				// longer be continued without corruption -> terminate it.
+				if isNetTimeout(err) {
+					return &stalledWriteError{err: err}
+				}
+				if isHardCopyErr(err) {
+					return err
+				}
+				return nil
 			}
 		}
 	}
@@ -197,7 +236,7 @@ func copyOneWay(
 	// use `syscall.RawConn.Read` on Unix so `bp` is returned to `bufpool` BEFORE parking in epoll on `EAGAIN`.
 	// Active streams perform the exact same 1 `read(2)` syscall/chunk, while 4,000+ idle connections hold 0 B of heap!
 	if srcIsTCP && tryCopyFromRawTCP(dst, srcTCP, slabSize, user, nodeLim, isUpload, idleTimeout, abortPeer, peerDone, lastActive) {
-		return
+		return nil
 	}
 
 	bp := bufpool.Get(slabSize)
@@ -206,13 +245,13 @@ func copyOneWay(
 
 	for {
 		if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
-			return
+			return nil
 		}
 		effIdle := effectiveIdle(idleTimeout, peerDone)
 		_ = src.SetReadDeadline(time.Now().Add(effIdle))
 		if abortPeer != nil && abortPeer.Load() {
 			_ = src.SetReadDeadline(time.Now())
-			return
+			return nil
 		}
 		nr, rerr := src.Read(buf)
 		if nr > 0 {
@@ -239,7 +278,17 @@ func copyOneWay(
 				lastActive.Store(time.Now().UnixNano())
 			}
 			if werr != nil || nw != nr {
-				return
+				if werr == nil {
+					werr = io.ErrShortWrite
+				}
+				if isNetTimeout(werr) {
+					// A write stall past its deadline is a hard failure (unlike an idle read timeout).
+					return &stalledWriteError{err: werr}
+				}
+				if errors.Is(werr, net.ErrClosed) {
+					return nil
+				}
+				return werr
 			}
 		}
 		if rerr != nil {
@@ -248,9 +297,28 @@ func copyOneWay(
 					continue
 				}
 			}
-			return
+			if isHardCopyErr(rerr) {
+				return rerr
+			}
+			return nil
 		}
 	}
+}
+
+// stalledWriteError marks a write-deadline expiry so callers treat it as a hard failure
+// (isHardCopyErr would otherwise classify any net timeout as benign idle expiry).
+type stalledWriteError struct{ err error }
+
+func (e *stalledWriteError) Error() string { return "relay write stalled: " + e.err.Error() }
+func (e *stalledWriteError) Unwrap() error { return e.err }
+
+// spliceTimeoutIsReadSide reports whether err from the splice fast path is a timeout caused by the
+// src read-deadline slice (benign: the pipe is empty) rather than dst's write deadline (data that
+// was already drained into the splice pipe is lost). Go reports both as the same "readfrom"
+// timeout, so the dst write deadline is the discriminator: a write timeout can only fire at or
+// after writeDeadline, which is always set later than the read slice.
+func spliceTimeoutIsReadSide(err error, writeDeadline, now time.Time) bool {
+	return isNetTimeout(err) && now.Before(writeDeadline)
 }
 
 func writeFull(w io.Writer, b []byte) (int, error) {

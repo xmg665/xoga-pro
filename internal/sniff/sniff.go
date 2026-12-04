@@ -42,35 +42,131 @@ func Inspect(b []byte) Result {
 	return Result{}
 }
 
-// IsBitTorrent performs fast zero-allocation signature checks for BitTorrent TCP, uTP, DHT, and Trackers.
+// IsBitTorrent performs fast zero-allocation signature checks for BitTorrent TCP, DHT, and Trackers.
+// Every signature is anchored to the message structure it belongs to (instead of matching anywhere
+// in the payload) so ordinary HTTP bodies / JSON / file uploads that merely mention e.g. "ut_pex" or
+// "/announce?info_hash=" are not misclassified as BitTorrent.
 func IsBitTorrent(b []byte) bool {
 	if len(b) >= 20 && bytes.Equal(b[:20], btMagic) {
 		return true
 	}
-	if bytes.Contains(b, dhtPingMagic) || bytes.Contains(b, dhtRespMagic) || bytes.Contains(b, dhtQueryMagic) {
+	// DHT KRPC messages are bencoded dictionaries: the payload itself starts with "d1:".
+	if bytes.HasPrefix(b, dhtPingMagic) || bytes.HasPrefix(b, dhtRespMagic) {
 		return true
 	}
-	if bytes.Contains(b, utMetaMagic) || bytes.Contains(b, utPexMagic) {
+	if bytes.HasPrefix(b, []byte("d1:")) && bytes.Contains(b, dhtQueryMagic) {
 		return true
 	}
-	if bytes.Contains(b, announceMagic) || bytes.Contains(b, scrapeMagic) {
-		return true
+	// BEP 10 extension handshake: <len:4><msg_id=20><ext_id=0><bencoded dict with "m" containing ut_*>.
+	if len(b) >= 7 && b[4] == 20 && b[5] == 0 && b[6] == 'd' {
+		msgLen := int(binary.BigEndian.Uint32(b[:4]))
+		end := 4 + msgLen
+		if msgLen >= 2 && end > 6 {
+			if end > len(b) {
+				end = len(b)
+			}
+			dict := b[6:end]
+			if bytes.Contains(dict, utMetaMagic) || bytes.Contains(dict, utPexMagic) {
+				return true
+			}
+		}
+	}
+	// HTTP tracker: the announce/scrape path must appear in the request-line of a GET request.
+	if bytes.HasPrefix(b, []byte("GET ")) {
+		line := b
+		if nl := bytes.IndexByte(b, '\n'); nl >= 0 {
+			line = b[:nl]
+		}
+		if bytes.Contains(line, announceMagic) || bytes.Contains(line, scrapeMagic) {
+			return true
+		}
 	}
 	return false
 }
 
-// SniffTLSClientHello extracts the SNI hostname from a TLS ClientHello record.
-func SniffTLSClientHello(b []byte) (string, bool) {
-	// Record header: ContentType(1)==0x16, Version(2), Length(2)
-	if len(b) < 43 || b[0] != 0x16 || b[1] != 0x03 {
-		return "", false
+// maxClientHelloSize bounds how many handshake bytes are reassembled across TLS records.
+// Real ClientHellos (including post-quantum key shares) are well below this.
+const maxClientHelloSize = 64 * 1024
+
+// maxTLSRecordLen is the largest legal TLSPlaintext fragment (2^14) plus slack for
+// non-conforming but widely tolerated stacks.
+const maxTLSRecordLen = 16384 + 2048
+
+// clientHelloHandshake returns the ClientHello handshake message (starting at the 4-byte
+// handshake header) carried by one or more consecutive TLS handshake records in b.
+// ClientHellos fragmented across several records (e.g. Xray "fragment" / anti-SNI-filtering
+// tricks) are reassembled up to maxClientHelloSize. The fast path (whole ClientHello inside
+// the first record) is zero-copy. A truncated trailing record is tolerated: whatever bytes
+// are present are returned so best-effort parsing still works on short peeks.
+func clientHelloHandshake(b []byte) ([]byte, bool) {
+	if len(b) < 5 || b[0] != 0x16 || b[1] != 0x03 {
+		return nil, false
 	}
 	recLen := int(binary.BigEndian.Uint16(b[3:5]))
+	if recLen == 0 || recLen > maxTLSRecordLen {
+		return nil, false
+	}
 	end := 5 + recLen
 	if end > len(b) {
 		end = len(b)
 	}
-	p := b[5:end]
+	first := b[5:end]
+	if len(first) > 0 && first[0] != 0x01 {
+		return nil, false
+	}
+	if len(first) >= 4 {
+		need := 4 + (int(first[1])<<16 | int(first[2])<<8 | int(first[3]))
+		if need <= len(first) {
+			return first[:need], true
+		}
+		if end == len(b) {
+			// Single (possibly truncated) record: nothing more to reassemble.
+			return first, true
+		}
+	}
+
+	// Slow path: concatenate the payloads of consecutive handshake records.
+	hs := make([]byte, 0, min(len(b), maxClientHelloSize))
+	pos := 0
+	for pos+5 <= len(b) && b[pos] == 0x16 && b[pos+1] == 0x03 {
+		rl := int(binary.BigEndian.Uint16(b[pos+3 : pos+5]))
+		if rl == 0 || rl > maxTLSRecordLen {
+			break
+		}
+		e := pos + 5 + rl
+		if e > len(b) {
+			e = len(b)
+		}
+		chunk := b[pos+5 : e]
+		if len(hs)+len(chunk) > maxClientHelloSize {
+			chunk = chunk[:maxClientHelloSize-len(hs)]
+		}
+		hs = append(hs, chunk...)
+		if len(hs) >= 1 && hs[0] != 0x01 {
+			return nil, false
+		}
+		if len(hs) >= 4 {
+			need := 4 + (int(hs[1])<<16 | int(hs[2])<<8 | int(hs[3]))
+			if need <= len(hs) {
+				return hs[:need], true
+			}
+		}
+		if len(hs) >= maxClientHelloSize {
+			break
+		}
+		pos = e
+	}
+	return hs, len(hs) > 0
+}
+
+// SniffTLSClientHello extracts the SNI hostname from a TLS ClientHello, reassembling the
+// handshake across multiple TLS records when the ClientHello is fragmented.
+func SniffTLSClientHello(b []byte) (string, bool) {
+	// Record header: ContentType(1)==0x16, Version(2), Length(2); the handshake may span several records.
+	p, ok := clientHelloHandshake(b)
+	if !ok {
+		return "", false
+	}
 	// HandshakeType(1)==0x01 (ClientHello), Length(3), Version(2), Random(32)
 	if len(p) < 38 || p[0] != 0x01 {
 		return "", false

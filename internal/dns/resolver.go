@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -69,7 +70,16 @@ const (
 	defaultSystemDNSTTL uint32 = 60
 	negTTLNotFound      int64  = 15
 	negTTLTempFail      int64  = 5
+
+	// maxConcurrentUpstreamQueries bounds the number of in-flight (de-duplicated) upstream
+	// lookups per Resolver. Random-subdomain floods would otherwise spawn one goroutine plus
+	// one or more sockets per unique name and exhaust file descriptors (starving accept()).
+	// When the limit is reached new names fail fast (serve-stale still applies).
+	maxConcurrentUpstreamQueries = 256
 )
+
+// errDNSBusy is returned (and never negatively cached) when the upstream query limit is hit.
+var errDNSBusy = errors.New("dns: too many concurrent upstream queries")
 
 type upstreamRule struct {
 	server      string // e.g. "154.12.1.1:53", "tcp://8.8.8.8:53", "tls://1.1.1.1:853", "https://dns.example.com/dns-query"
@@ -223,6 +233,27 @@ type Resolver struct {
 
 	dohClient    *http.Client
 	systemLookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+	// upstreamSem bounds concurrent upstream queries; nil means unlimited.
+	upstreamSem chan struct{}
+}
+
+func (r *Resolver) tryAcquireUpstream() bool {
+	if r.upstreamSem == nil {
+		return true
+	}
+	select {
+	case r.upstreamSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Resolver) releaseUpstream() {
+	if r.upstreamSem != nil {
+		<-r.upstreamSem
+	}
 }
 
 func NewResolver(dnsYmlPath, dnsConfigURL string, defaultServers []string, defaultStrategy string) *Resolver {
@@ -234,6 +265,7 @@ func NewResolver(dnsYmlPath, dnsConfigURL string, defaultServers []string, defau
 		cache:           make(map[cacheKey]cacheEntry, 256),
 		negCache:        make(map[cacheKey]negCacheEntry, 128),
 		inflight:        make(map[cacheKey]*inflightCall, 32),
+		upstreamSem:     make(chan struct{}, maxConcurrentUpstreamQueries),
 		dohClient: &http.Client{
 			// Do NOT set a hard Client.Timeout here because reloadNow(true) uses an 8s
 			// context timeout for remote dns_config_url while exchangeDoH enforces a 5s
@@ -427,6 +459,15 @@ func (r *Resolver) ResolveAll(ctx context.Context, host string, overrideStrategy
 		}
 		r.cacheMu.RUnlock()
 
+		if !r.tryAcquireUpstream() {
+			// Fail fast instead of piling up goroutines/sockets under a random-subdomain flood.
+			r.inflightMu.Unlock()
+			if len(staleAddrs) > 0 {
+				return staleAddrs, nil
+			}
+			return nil, errDNSBusy
+		}
+
 		call = &inflightCall{done: make(chan struct{})}
 		r.inflight[ck] = call
 		go func(srvs []string) {
@@ -467,7 +508,8 @@ func (r *Resolver) ResolveAll(ctx context.Context, host string, overrideStrategy
 				if len(srvs) == 1 && srvs[0] == systemDNSServer {
 					lastErr = fmt.Errorf("dns resolve %s via system: %w", domain, lastErr)
 				} else {
-					lastErr = fmt.Errorf("dns resolve %s via %v: %w", domain, srvs, lastErr)
+					// Never embed raw server strings: DoH URLs may carry access tokens in path/query.
+					lastErr = fmt.Errorf("dns resolve %s via %s: %w", domain, redactServerList(srvs), lastErr)
 				}
 			}
 			if lastErr != nil {
@@ -478,6 +520,7 @@ func (r *Resolver) ResolveAll(ctx context.Context, host string, overrideStrategy
 			call.ttl = ttl
 			call.err = lastErr
 
+			r.releaseUpstream()
 			r.inflightMu.Lock()
 			delete(r.inflight, ck)
 			r.inflightMu.Unlock()
@@ -676,11 +719,11 @@ func (r *Resolver) querySingleType(ctx context.Context, srv, domain string, qtyp
 	case strings.HasPrefix(lower, "udp://"):
 		isUDP = true
 		udpTarget = ensurePort53(srv[6:])
-		respWire, err = exchangeUDP(ctx, udpTarget, reqWire)
+		respWire, err = exchangeUDP(ctx, udpTarget, reqWire, udpResponseMatcher(txID, domain, qtype))
 	default:
 		isUDP = true
 		udpTarget = ensurePort53(srv)
-		respWire, err = exchangeUDP(ctx, udpTarget, reqWire)
+		respWire, err = exchangeUDP(ctx, udpTarget, reqWire, udpResponseMatcher(txID, domain, qtype))
 	}
 	if err != nil {
 		return nil, 0, err
@@ -707,6 +750,11 @@ func (r *Resolver) exchangeDoH(ctx context.Context, dohURL string, wire []byte) 
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := r.dohClient.Do(req)
 	if err != nil {
+		// *url.Error embeds the full request URL (which may contain a DoH access token).
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = redactServer(ue.URL)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -716,7 +764,71 @@ func (r *Resolver) exchangeDoH(ctx context.Context, dohURL string, wire []byte) 
 	return io.ReadAll(io.LimitReader(resp.Body, 8192))
 }
 
-func exchangeUDP(ctx context.Context, addr string, wire []byte) ([]byte, error) {
+// redactServer strips credentials, path and query from DoH URLs so upstream access tokens
+// never leak into error strings / logs. Plain host:port style servers are returned unchanged.
+func redactServer(srv string) string {
+	if srv == systemDNSServer {
+		return "system"
+	}
+	lower := strings.ToLower(srv)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		u, err := url.Parse(srv)
+		if err != nil || u.Host == "" {
+			return "doh://[redacted]"
+		}
+		redacted := u.Scheme + "://" + u.Host
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
+			redacted += "/[redacted]"
+		}
+		return redacted
+	}
+	return srv
+}
+
+func redactServerList(srvs []string) string {
+	parts := make([]string, len(srvs))
+	for i, s := range srvs {
+		parts[i] = redactServer(s)
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// udpResponseMatcher returns a cheap pre-filter for UDP DNS replies: transaction ID, QR bit and
+// the echoed question must match the query. Error responses (rcode!=0) with an empty question
+// section (e.g. FORMERR/REFUSED from some servers) are accepted so they fail fast in decoding.
+func udpResponseMatcher(txID uint16, domain string, qtype uint16) func([]byte) bool {
+	want := strings.TrimSuffix(domain, ".")
+	return func(msg []byte) bool {
+		if len(msg) < 12 || binary.BigEndian.Uint16(msg[0:2]) != txID {
+			return false
+		}
+		flags := binary.BigEndian.Uint16(msg[2:4])
+		if flags&0x8000 == 0 {
+			return false
+		}
+		qd := binary.BigEndian.Uint16(msg[4:6])
+		if qd == 0 {
+			return flags&0x000F != 0
+		}
+		if qd != 1 {
+			return false
+		}
+		qname, next, err := readDNSName(msg, 12)
+		if err != nil || next+4 > len(msg) {
+			return false
+		}
+		if want != "" && !strings.EqualFold(qname, want) {
+			return false
+		}
+		return binary.BigEndian.Uint16(msg[next:next+2]) == qtype &&
+			binary.BigEndian.Uint16(msg[next+2:next+4]) == 1
+	}
+}
+
+// exchangeUDP sends wire and keeps reading until a reply accepted by `accept` arrives or the
+// deadline expires. Stray/forged/late packets (wrong ID or question) are ignored instead of
+// failing the whole lookup (which would otherwise be negatively cached).
+func exchangeUDP(ctx context.Context, addr string, wire []byte, accept func([]byte) bool) ([]byte, error) {
 	var d net.Dialer
 	d.Timeout = 3 * time.Second
 	conn, err := d.DialContext(ctx, "udp", addr)
@@ -736,13 +848,21 @@ func exchangeUDP(ctx context.Context, addr string, wire []byte) ([]byte, error) 
 	}
 	bp := bufpool.Get(bufpool.SmallSize)
 	defer bufpool.Put(bp)
-	n, err := conn.Read(*bp)
-	if err != nil {
-		return nil, err
+	for {
+		n, err := conn.Read(*bp)
+		if err != nil {
+			return nil, err
+		}
+		if accept != nil && !accept((*bp)[:n]) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		out := make([]byte, n)
+		copy(out, (*bp)[:n])
+		return out, nil
 	}
-	out := make([]byte, n)
-	copy(out, (*bp)[:n])
-	return out, nil
 }
 
 func exchangeTCP(ctx context.Context, addr string, wire []byte) ([]byte, error) {
@@ -1241,7 +1361,7 @@ func (r *Resolver) reloadNow(initial bool) {
 	r.cacheMu.Unlock()
 
 	if !initial && len(rules) > 0 {
-		logger.Infof("Hot-reloaded dns.yml (%d upstream rule groups, default_dns=%v)", len(rules), defs)
+		logger.Infof("Hot-reloaded dns.yml (%d upstream rule groups, default_dns=%s)", len(rules), redactServerList(defs))
 	}
 }
 
