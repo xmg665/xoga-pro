@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -426,6 +427,8 @@ func (s *anytlsSession) closeAllStreams() {
 }
 
 func (s *anytlsSession) serveStream(st *anytlsStream) {
+	s.user.AcquireAsyncWork()
+	defer s.user.ReleaseAsyncWork()
 	defer st.Close()
 
 	if err := s.user.AcquireSubStream(); err != nil {
@@ -557,7 +560,18 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		sockMu.Unlock()
 	}
 
+	var fixedUDPAddr *net.UDPAddr
+	var fixedUDPConn net.PacketConn
+
 	startReader := func(key string, pc net.PacketConn) {
+		var directConnectUDP *net.UDPConn
+		var wantSrc netip.AddrPort
+		if isConnect && fixedUDPAddr != nil {
+			if uc, ok := pc.(*net.UDPConn); ok {
+				directConnectUDP = uc
+				wantSrc = fixedUDPAddr.AddrPort()
+			}
+		}
 		wg.Add(1)
 		go func() {
 			defer func() {
@@ -580,13 +594,32 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 			defer bufpool.Put(bp)
 
 			nextWait := idleDur
+			arm := true
 			for {
 				if s.user.IsDisabled() {
 					_ = st.Close()
 					return
 				}
-				_ = pc.SetReadDeadline(time.Now().Add(nextWait))
-				n, raddr, rerr := pc.ReadFrom(buf)
+				if arm {
+					_ = pc.SetReadDeadline(time.Now().Add(nextWait))
+				}
+				arm = true
+				var (
+					n     int
+					raddr net.Addr
+					rerr  error
+				)
+				if directConnectUDP != nil {
+					var src netip.AddrPort
+					n, src, rerr = directConnectUDP.ReadFromUDPAddrPort(buf)
+					if rerr == nil && !vlessUDPSourceMatches(src, wantSrc) {
+						// Drop off-path/spoofed packets without refreshing deadlines or billing download bytes.
+						arm = false
+						continue
+					}
+				} else {
+					n, raddr, rerr = pc.ReadFrom(buf)
+				}
 				if rerr != nil {
 					var ne net.Error
 					if errors.As(rerr, &ne) && ne.Timeout() {
@@ -598,9 +631,13 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 					return
 				}
 				nextWait = idleDur
-				ua, ok := raddr.(*net.UDPAddr)
-				if !ok || ua == nil || ua.IP == nil {
-					continue
+				var ua *net.UDPAddr
+				if directConnectUDP == nil {
+					var ok bool
+					ua, ok = raddr.(*net.UDPAddr)
+					if !ok || ua == nil || ua.IP == nil {
+						continue
+					}
 				}
 				lastActive.Store(time.Now().UnixNano())
 				if ul := s.user.EffectiveLimiter(); ul != nil {
@@ -643,6 +680,11 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		sockMu.Unlock()
 
 		// Dial outside sockMu so slow SOCKS5 UDP ASSOCIATE never blocks sibling goroutines.
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+		}
 		newPC, err := relay.DialUDPForRoute(ctx, route, isIPv6, s.srv.dnsRes)
 		if err != nil {
 			return nil, err
@@ -665,9 +707,15 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		return newPC, nil
 	}
 
-	// For connected UoT v2 mode, resolve & dial up front using the actual target's route and IP family.
-	if isConnect && fixedHost != "" {
-		initRoute := s.srv.aclEng.Load().DecideForNode(s.srv.cfg.NodeID, fixedHost, fixedPort, "", "")
+	// For connected UoT v2 mode, resolve & dial ONCE up front using the target's route and IP family.
+	if isConnect {
+		if fixedHost == "" {
+			return
+		}
+		var initRoute acl.OutboundTarget
+		if aclEng := s.srv.aclEng.Load(); aclEng != nil {
+			initRoute = aclEng.DecideForNode(s.srv.cfg.NodeID, fixedHost, fixedPort, "", "")
+		}
 		if initRoute.Action == acl.ActionBlock {
 			return
 		}
@@ -677,17 +725,20 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 			dcancel()
 			return
 		}
-		_, derr := getOrDialSocket(dctx, initRoute, initDst.IP.To4() == nil)
+		fixedUDPAddr = initDst
+		conn, derr := getOrDialSocket(dctx, initRoute, initDst.IP.To4() == nil)
 		dcancel()
 		if derr != nil {
 			return
 		}
+		fixedUDPConn = conn
 	}
 
 	bp := bufpool.Get(bufpool.MaxUDPSize)
 	inBuf := *bp
 	defer bufpool.Put(bp)
 
+	var udpCache udpTargetCache
 	nextWait := idleDur
 	for {
 		if s.user.IsDisabled() {
@@ -748,20 +799,24 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 		}
 		lastActive.Store(time.Now().UnixNano())
 
-		route := s.srv.aclEng.Load().DecideForNode(s.srv.cfg.NodeID, host, port, "", "")
-		if route.Action == acl.ActionBlock {
-			continue
-		}
-		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
-		dstAddr, err := relay.ResolveUDPTargetForRoute(rctx, host, port, route, s.srv.dnsRes)
-		if err != nil {
-			rcancel()
-			continue
-		}
-		udpConn, derr := getOrDialSocket(rctx, route, dstAddr.IP.To4() == nil)
-		rcancel()
-		if derr != nil {
-			continue
+		var (
+			dstAddr *net.UDPAddr
+			udpConn net.PacketConn
+		)
+		if isConnect {
+			dstAddr = fixedUDPAddr
+			udpConn = fixedUDPConn
+		} else {
+			var route acl.OutboundTarget
+			var err error
+			dstAddr, route, err = s.srv.resolveUDPTargetCached(context.Background(), &udpCache, host, port)
+			if err != nil {
+				continue
+			}
+			udpConn, err = getOrDialSocket(nil, route, dstAddr.IP.To4() == nil)
+			if err != nil {
+				continue
+			}
 		}
 
 		if ul := s.user.EffectiveLimiter(); ul != nil {
@@ -907,7 +962,8 @@ func (s *anytlsStream) pushRx(data []byte) {
 		}
 		s.rxMu.Unlock()
 	})
-	kill := false
+	killSelf := false
+	killedByEvict := false
 	for {
 		if s.localClose || s.peerEOF || sess.closed.Load() || sess.user.IsDisabled() {
 			break // drop
@@ -921,26 +977,127 @@ func (s *anytlsStream) pushRx(data []byte) {
 			lastSeq = seq
 			stallDeadline = now.Add(anytlsRxStallTimeout)
 		} else if !now.Before(stallDeadline) {
-			kill = true
-			break
+			if s.rxBuf.Len()+n > anytlsStreamRxCap {
+				killSelf = true
+				break
+			}
+			// Session budget exceeded while this stream fits within its per-stream cap:
+			// release s.rxMu before scanning sibling streams to avoid lock-order cycles,
+			// then abort the stream(s) holding the largest rxBuf until budget is freed.
+			s.rxMu.Unlock()
+			killedTarget := sess.evictLargestStreamsFor(s, n)
+			s.rxMu.Lock()
+			if killedTarget {
+				killedByEvict = true
+				break
+			}
+			stallDeadline = time.Now().Add(anytlsRxStallTimeout)
+			continue
 		}
 		s.rxCond.Wait()
 	}
 	pokeStopped = true
 	poke.Stop()
-	if kill {
-		// Consumer wedged: abort only this stream (error to the local reader, FIN to the peer)
-		// so the rest of the session can make progress again.
-		s.peerEOF = true
-		s.localClose = true
-		s.resetRxLocked()
-		s.rxCond.Broadcast()
-	}
 	s.rxMu.Unlock()
-	if kill {
-		sess.removeStream(s)
-		sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
+	if killSelf && !killedByEvict {
+		s.abortOnStall()
 	}
+}
+
+func (s *anytlsStream) abortOnStall() int64 {
+	s.rxMu.Lock()
+	hadPeerEOF := s.peerEOF
+	freed := int64(s.rxBuf.Len())
+	s.peerEOF = true
+	s.localClose = true
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+	}
+	s.resetRxLocked()
+	s.rxCond.Broadcast()
+	s.rxMu.Unlock()
+
+	s.sess.removeStream(s)
+	s.finOnce.Do(func() {
+		if !hadPeerEOF && !s.sess.closed.Load() {
+			s.sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
+		}
+	})
+	s.sess.wakeRxWaiter(s)
+	return freed
+}
+
+func (s *anytlsSession) evictLargestStreamsFor(target *anytlsStream, need int) (killedTarget bool) {
+	if used := s.rxBuffered.Load(); used == 0 || used+int64(need) <= anytlsSessionRxBudget {
+		return false
+	}
+	s.streamsMu.RLock()
+	list := make([]*anytlsStream, 0, len(s.streams))
+	for _, st := range s.streams {
+		list = append(list, st)
+	}
+	s.streamsMu.RUnlock()
+
+	type cand struct {
+		st  *anytlsStream
+		buf int
+	}
+	cands := make([]cand, 0, len(list))
+	targetBuf := 0
+	targetSeen := false
+	for _, st := range list {
+		st.rxMu.Lock()
+		closed := st.localClose || st.peerEOF
+		l := st.rxBuf.Len()
+		st.rxMu.Unlock()
+		if st == target {
+			targetSeen = true
+			targetBuf = l
+		}
+		if !closed && l > 0 {
+			cands = append(cands, cand{st: st, buf: l})
+		}
+	}
+	if !targetSeen {
+		target.rxMu.Lock()
+		targetBuf = target.rxBuf.Len()
+		target.rxMu.Unlock()
+	}
+	if targetBuf+need > anytlsStreamRxCap {
+		target.abortOnStall()
+		return true
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].buf != cands[j].buf {
+			return cands[i].buf > cands[j].buf
+		}
+		if (cands[i].st == target) != (cands[j].st == target) {
+			return cands[j].st == target
+		}
+		return cands[i].st.id < cands[j].st.id
+	})
+	if len(cands) == 0 || cands[0].st == target {
+		if used := s.rxBuffered.Load(); used == 0 || used+int64(need) <= anytlsSessionRxBudget {
+			return false
+		}
+		target.abortOnStall()
+		return true
+	}
+	for _, c := range cands {
+		if used := s.rxBuffered.Load(); used == 0 || used+int64(need) <= anytlsSessionRxBudget {
+			return false
+		}
+		if c.st == target {
+			target.abortOnStall()
+			return true
+		}
+		c.st.abortOnStall()
+	}
+	if used := s.rxBuffered.Load(); used == 0 || used+int64(need) <= anytlsSessionRxBudget {
+		return false
+	}
+	target.abortOnStall()
+	return true
 }
 
 // rxFitsLocked reports whether n more bytes may be buffered without exceeding the per-stream cap

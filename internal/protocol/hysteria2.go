@@ -158,15 +158,166 @@ func (s *Server) acceptHysteria2Loop(qln *quic.Listener) {
 }
 
 type hy2ConnState struct {
-	srv        *Server
-	qconn      *quic.Conn
-	clientIP   netip.Addr
-	authMu     sync.Mutex
-	authed     atomic.Bool
-	user       atomic.Pointer[stats.UserEntry]
-	sessConnID uint64
-	udpOnce    sync.Once
-	closed     bool // guarded by authMu; prevents ServeHTTP from acquiring after handleHy2Conn cleanup
+	srv          *Server
+	qconn        *quic.Conn
+	clientIP     netip.Addr
+	authMu       sync.Mutex
+	authFailures int // guarded by authMu; failed /auth attempts on this QUIC connection
+	authed       atomic.Bool
+	user         atomic.Pointer[stats.UserEntry]
+	sessConnID   uint64
+	udpOnce      sync.Once
+	closed       bool // guarded by authMu; prevents ServeHTTP from acquiring after handleHy2Conn cleanup
+}
+
+const (
+	hy2AuthLimiterShards = 64
+	hy2AuthLimiterSets   = 8
+	hy2AuthLimiterWays   = 8
+)
+
+var (
+	hy2MaxConnAuthFailures = 3
+	hy2MaxIPAuthFailures   = 20
+	hy2AuthFailWindow      = 10 * time.Second
+)
+
+type hy2AuthFailSlot struct {
+	srv       *Server
+	bucket    [16]byte
+	windowEnd int64 // UnixNano
+	count     int
+}
+
+type hy2AuthFailShard struct {
+	mu   sync.Mutex
+	sets [hy2AuthLimiterSets][hy2AuthLimiterWays]hy2AuthFailSlot
+}
+
+// hy2AuthFailLimiter is a fixed-memory, 64-shard, 8-way set-associative rate limiter capping
+// failed Hysteria2 /auth attempts per IPv4 (/32) or IPv6 (/64) subnet.
+type hy2AuthFailLimiter struct {
+	shards [hy2AuthLimiterShards]hy2AuthFailShard
+}
+
+var globalHy2AuthLimiter hy2AuthFailLimiter
+
+func hy2CanonicalAuthBucket(ip netip.Addr) ([16]byte, bool) {
+	var out [16]byte
+	if !ip.IsValid() {
+		return out, false
+	}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		v4 := ip.As4()
+		out[10] = 0xff
+		out[11] = 0xff
+		copy(out[12:16], v4[:])
+		return out, true
+	}
+	v6 := ip.As16()
+	copy(out[:8], v6[:8])
+	return out, true
+}
+
+func hy2HashBucket(srv *Server, bucket [16]byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(bucket); i++ {
+		h ^= uint64(bucket[i])
+		h *= 1099511628211
+	}
+	if srv != nil {
+		if srv.cfg != nil {
+			h ^= uint64(srv.cfg.NodeID)
+			h *= 1099511628211
+		}
+		if srv.spec != nil {
+			h ^= uint64(srv.spec.ServerPort)
+			h *= 1099511628211
+		}
+	}
+	return splitMix64(h)
+}
+
+func (l *hy2AuthFailLimiter) isBlocked(srv *Server, ip netip.Addr, now time.Time) bool {
+	bucket, ok := hy2CanonicalAuthBucket(ip)
+	if !ok {
+		return false
+	}
+	maxFail := hy2MaxIPAuthFailures
+	if maxFail <= 0 {
+		return false
+	}
+	h := hy2HashBucket(srv, bucket)
+	shard := &l.shards[h&(hy2AuthLimiterShards-1)]
+	setIdx := (h >> 6) & (hy2AuthLimiterSets - 1)
+	nowNano := now.UnixNano()
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	ways := &shard.sets[setIdx]
+	for i := 0; i < hy2AuthLimiterWays; i++ {
+		sl := &ways[i]
+		if sl.srv == srv && sl.bucket == bucket {
+			if nowNano >= sl.windowEnd {
+				*sl = hy2AuthFailSlot{}
+				return false
+			}
+			return sl.count >= maxFail
+		}
+	}
+	return false
+}
+
+func (l *hy2AuthFailLimiter) recordFailure(srv *Server, ip netip.Addr, now time.Time) bool {
+	bucket, ok := hy2CanonicalAuthBucket(ip)
+	if !ok {
+		return false
+	}
+	maxFail := hy2MaxIPAuthFailures
+	win := hy2AuthFailWindow
+	if maxFail <= 0 || win <= 0 {
+		return false
+	}
+	h := hy2HashBucket(srv, bucket)
+	shard := &l.shards[h&(hy2AuthLimiterShards-1)]
+	setIdx := (h >> 6) & (hy2AuthLimiterSets - 1)
+	nowNano := now.UnixNano()
+	expNano := nowNano + int64(win)
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	ways := &shard.sets[setIdx]
+	for i := 0; i < hy2AuthLimiterWays; i++ {
+		sl := &ways[i]
+		if sl.srv == srv && sl.bucket == bucket {
+			if nowNano >= sl.windowEnd {
+				sl.windowEnd = expNano
+				sl.count = 1
+			} else {
+				sl.count++
+			}
+			return sl.count >= maxFail
+		}
+	}
+	victim := 0
+	for i := 0; i < hy2AuthLimiterWays; i++ {
+		sl := &ways[i]
+		if sl.srv == nil || nowNano >= sl.windowEnd {
+			victim = i
+			break
+		}
+		if sl.windowEnd < ways[victim].windowEnd {
+			victim = i
+		}
+	}
+	ways[victim] = hy2AuthFailSlot{
+		srv:       srv,
+		bucket:    bucket,
+		windowEnd: expNano,
+		count:     1,
+	}
+	return 1 >= maxFail
 }
 
 func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -174,8 +325,18 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.authMu.Lock()
 		defer h.authMu.Unlock()
 
-		if h.closed || h.qconn.Context().Err() != nil {
+		if h.closed || (h.qconn != nil && h.qconn.Context().Err() != nil) {
 			http.NotFound(w, r)
+			return
+		}
+
+		now := time.Now()
+		if globalHy2AuthLimiter.isBlocked(h.srv, h.clientIP, now) {
+			h.closed = true
+			http.NotFound(w, r)
+			if h.qconn != nil {
+				_ = h.qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeExcessiveLoad), "")
+			}
 			return
 		}
 
@@ -199,7 +360,15 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			user = idx.LookupPassword(cred)
 		}
 		if user == nil || user.IsDisabled() {
+			h.authFailures++
+			ipBlocked := globalHy2AuthLimiter.recordFailure(h.srv, h.clientIP, now)
 			http.NotFound(w, r)
+			if (hy2MaxConnAuthFailures > 0 && h.authFailures >= hy2MaxConnAuthFailures) || ipBlocked {
+				h.closed = true
+				if h.qconn != nil {
+					_ = h.qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeRequestRejected), "")
+				}
+			}
 			return
 		}
 
@@ -209,6 +378,7 @@ func (h *hy2ConnState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		h.authFailures = 0
 		h.user.Store(user)
 		h.sessConnID = cid
 		h.authed.Store(true)
@@ -619,6 +789,7 @@ func (h *hy2ConnState) serveDatagrams() {
 	var mu sync.Mutex
 	sessions := make(map[hy2UDPKey]*hy2UDPSess)
 	frags := newHy2FragReassembler()
+	var udpCache udpTargetCache
 	var outPktID atomic.Uint32
 
 	defer func() {
@@ -646,168 +817,170 @@ func (h *hy2ConnState) serveDatagrams() {
 			_ = h.qconn.CloseWithError(0, "quota/account expired")
 			return
 		}
-		sessID, pktID, fragID, fragCnt, addrStr, payload, perr := parseHy2UDPMessage(dgram)
-		if perr != nil || fragCnt == 0 {
-			continue
-		}
+		if stop := func() bool {
+			user.AcquireAsyncWork()
+			defer user.ReleaseAsyncWork()
 
-		if fragCnt > 1 {
-			if fragID >= fragCnt || fragCnt > 255 {
-				continue
+			sessID, pktID, fragID, fragCnt, addrStr, payload, perr := parseHy2UDPMessage(dgram)
+			if perr != nil || fragCnt == 0 {
+				return false
 			}
-			mu.Lock()
-			mergedAddr, merged, done := frags.add(sessID, pktID, fragID, fragCnt, addrStr, payload)
-			mu.Unlock()
-			if !done {
-				continue
-			}
-			addrStr = mergedAddr
-			payload = merged
-		}
 
-		host, portStr, err := net.SplitHostPort(addrStr)
-		if err != nil {
-			continue
-		}
-		portNum, err := strconv.Atoi(portStr)
-		if err != nil || portNum <= 0 || portNum > 65535 {
-			continue
-		}
-
-		route := h.srv.aclEng.Load().DecideForNode(h.srv.cfg.NodeID, host, uint16(portNum), "", "")
-		if route.Action == acl.ActionBlock {
-			continue
-		}
-
-		rctx, rcancel := context.WithTimeout(context.Background(), 4*time.Second)
-		dstUDP, err := relay.ResolveUDPTargetForRoute(rctx, host, uint16(portNum), route, h.srv.dnsRes)
-		if err != nil {
-			rcancel()
-			continue
-		}
-		isIPv6 := dstUDP.IP.To4() == nil
-		key := hy2UDPKey{sessID: sessID, routeKey: udpRouteKey(route, isIPv6)}
-		_, isHostIP := netip.ParseAddr(strings.Trim(host, "[]"))
-
-		mu.Lock()
-		if sessions == nil {
-			mu.Unlock()
-			rcancel()
-			return
-		}
-		us, exists := sessions[key]
-		if exists && us.user != user {
-			delete(sessions, key)
-			_ = us.udpConn.Close()
-			exists = false
-			us = nil
-		}
-		if exists {
-			us.lastSeen.Store(time.Now().UnixNano())
-			mu.Unlock()
-			rcancel()
-		} else {
-			if len(sessions) >= 128 {
+			if fragCnt > 1 {
+				if fragID >= fragCnt || fragCnt > 255 {
+					return false
+				}
+				mu.Lock()
+				mergedAddr, merged, done := frags.add(sessID, pktID, fragID, fragCnt, addrStr, payload)
 				mu.Unlock()
-				rcancel()
-				continue
+				if !done {
+					return false
+				}
+				addrStr = mergedAddr
+				payload = merged
 			}
-			mu.Unlock()
 
-			// Dial outbound UDP and acquire Redis-backed UDP slot OUTSIDE mu.
-			uconn, lerr := relay.DialUDPForRoute(rctx, route, isIPv6, h.srv.dnsRes)
-			rcancel()
-			if lerr != nil {
-				continue
+			host, portStr, err := net.SplitHostPort(addrStr)
+			if err != nil {
+				return false
 			}
-			slotID, serr := user.AcquireUDPSession(h.clientIP, h.srv.tracker.IPTTLSeconds(), h.srv.tracker.RedisLimiter(), uconn)
-			if serr != nil {
-				_ = uconn.Close()
-				continue
+			portNum, err := strconv.Atoi(portStr)
+			if err != nil || portNum <= 0 || portNum > 65535 {
+				return false
 			}
+
+			dstUDP, route, err := h.srv.resolveUDPTargetCached(ctx, &udpCache, host, uint16(portNum))
+			if err != nil {
+				return false
+			}
+			isIPv6 := dstUDP.IP.To4() == nil
+			key := hy2UDPKey{sessID: sessID, routeKey: udpRouteKey(route, isIPv6)}
+			_, isHostIP := netip.ParseAddr(strings.Trim(host, "[]"))
 
 			mu.Lock()
 			if sessions == nil {
 				mu.Unlock()
-				_ = uconn.Close()
-				user.ReleaseUDPSession(slotID)
-				return
+				return true
 			}
-			if existing, ok := sessions[key]; ok && existing.user == user {
-				existing.lastSeen.Store(time.Now().UnixNano())
-				us = existing
-				mu.Unlock()
-				_ = uconn.Close()
-				user.ReleaseUDPSession(slotID)
-			} else {
-				if existing != nil {
-					delete(sessions, key)
-					_ = existing.udpConn.Close()
-				}
-				us = &hy2UDPSess{udpConn: uconn, user: user, udpSlotID: slotID}
+			us, exists := sessions[key]
+			if exists && us.user != user {
+				delete(sessions, key)
+				_ = us.udpConn.Close()
+				exists = false
+				us = nil
+			}
+			if exists {
 				us.lastSeen.Store(time.Now().UnixNano())
-				sessions[key] = us
+				mu.Unlock()
+			} else {
+				if len(sessions) >= 128 {
+					mu.Unlock()
+					return false
+				}
 				mu.Unlock()
 
-				go func(k hy2UDPKey, sess *hy2UDPSess) {
-					defer func() {
-						_ = sess.udpConn.Close()
-						sess.user.ReleaseUDPSession(sess.udpSlotID)
-						mu.Lock()
-						if sessions != nil && sessions[k] == sess {
-							delete(sessions, k)
-						}
-						mu.Unlock()
-					}()
+				// Dial outbound UDP and acquire Redis-backed UDP slot OUTSIDE mu.
+				dctx, dcancel := context.WithTimeout(ctx, 4*time.Second)
+				uconn, lerr := relay.DialUDPForRoute(dctx, route, isIPv6, h.srv.dnsRes)
+				dcancel()
+				if lerr != nil {
+					return false
+				}
+				slotID, serr := user.AcquireUDPSession(h.clientIP, h.srv.tracker.IPTTLSeconds(), h.srv.tracker.RedisLimiter(), uconn)
+				if serr != nil {
+					_ = uconn.Close()
+					return false
+				}
 
-					for {
-						if cur := h.user.Load(); cur != sess.user || sess.user.IsDisabled() {
-							return
-						}
-						_ = sess.udpConn.SetReadDeadline(time.Now().Add(idleDur))
-						rn, raddr, rbuf, bp, rerr := relay.ReadPacketZeroIdle(sess.udpConn)
-						if rerr != nil {
-							var ne net.Error
-							if errors.As(rerr, &ne) && ne.Timeout() && time.Since(time.Unix(0, sess.lastSeen.Load())) < idleDur {
+				mu.Lock()
+				if sessions == nil {
+					mu.Unlock()
+					_ = uconn.Close()
+					user.ReleaseUDPSession(slotID)
+					return true
+				}
+				if existing, ok := sessions[key]; ok && existing.user == user {
+					existing.lastSeen.Store(time.Now().UnixNano())
+					us = existing
+					mu.Unlock()
+					_ = uconn.Close()
+					user.ReleaseUDPSession(slotID)
+				} else {
+					if existing != nil {
+						delete(sessions, key)
+						_ = existing.udpConn.Close()
+					}
+					us = &hy2UDPSess{udpConn: uconn, user: user, udpSlotID: slotID}
+					us.lastSeen.Store(time.Now().UnixNano())
+					sessions[key] = us
+					mu.Unlock()
+
+					sess := us
+					sess.user.AcquireAsyncWork()
+					go func(k hy2UDPKey, sess *hy2UDPSess) {
+						defer sess.user.ReleaseAsyncWork()
+						defer func() {
+							_ = sess.udpConn.Close()
+							sess.user.ReleaseUDPSession(sess.udpSlotID)
+							mu.Lock()
+							if sessions != nil && sessions[k] == sess {
+								delete(sessions, k)
+							}
+							mu.Unlock()
+						}()
+
+						for {
+							if cur := h.user.Load(); cur != sess.user || sess.user.IsDisabled() {
+								return
+							}
+							_ = sess.udpConn.SetReadDeadline(time.Now().Add(idleDur))
+							rn, raddr, rbuf, bp, rerr := relay.ReadPacketZeroIdle(sess.udpConn)
+							if rerr != nil {
+								var ne net.Error
+								if errors.As(rerr, &ne) && ne.Timeout() && time.Since(time.Unix(0, sess.lastSeen.Load())) < idleDur {
+									continue
+								}
+								return
+							}
+							if raddr == nil {
+								bufpool.Put(bp)
 								continue
 							}
-							return
-						}
-						if raddr == nil {
-							bufpool.Put(bp)
-							continue
-						}
-						if cur := h.user.Load(); cur != sess.user || sess.user.IsDisabled() {
-							bufpool.Put(bp)
-							return
-						}
-						sess.lastSeen.Store(time.Now().UnixNano())
-						if ul := sess.user.EffectiveLimiter(); ul != nil {
-							ul.Wait(rn)
-						}
-						h.srv.tracker.NodeLimiter.Wait(rn)
-						sess.user.AddDownload(int64(rn))
+							if cur := h.user.Load(); cur != sess.user || sess.user.IsDisabled() {
+								bufpool.Put(bp)
+								return
+							}
+							sess.lastSeen.Store(time.Now().UnixNano())
+							if ul := sess.user.EffectiveLimiter(); ul != nil {
+								ul.Wait(rn)
+							}
+							h.srv.tracker.NodeLimiter.Wait(rn)
+							sess.user.AddDownload(int64(rn))
 
-						srcStr := sess.replyAddrString(raddr)
-						pid := uint16(outPktID.Add(1))
-						sendHy2UDPDatagrams(h.qconn, k.sessID, pid, srcStr, rbuf[:rn])
-						bufpool.Put(bp)
-					}
-				}(key, us)
+							srcStr := sess.replyAddrString(raddr)
+							pid := uint16(outPktID.Add(1))
+							sendHy2UDPDatagrams(h.qconn, k.sessID, pid, srcStr, rbuf[:rn])
+							bufpool.Put(bp)
+						}
+					}(key, us)
+				}
 			}
-		}
 
-		if isHostIP != nil {
-			us.rememberDomain(dstUDP, addrStr)
-		} else {
-			us.forgetDomain(dstUDP)
+			if isHostIP != nil {
+				us.rememberDomain(dstUDP, addrStr)
+			} else {
+				us.forgetDomain(dstUDP)
+			}
+			if ul := user.EffectiveLimiter(); ul != nil {
+				ul.Wait(len(payload))
+			}
+			h.srv.tracker.NodeLimiter.Wait(len(payload))
+			user.AddUpload(int64(len(payload)))
+			_, _ = us.udpConn.WriteTo(payload, dstUDP)
+			return false
+		}(); stop {
+			return
 		}
-		if ul := user.EffectiveLimiter(); ul != nil {
-			ul.Wait(len(payload))
-		}
-		h.srv.tracker.NodeLimiter.Wait(len(payload))
-		user.AddUpload(int64(len(payload)))
-		_, _ = us.udpConn.WriteTo(payload, dstUDP)
 	}
 }
 

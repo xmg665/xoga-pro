@@ -188,6 +188,11 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 		}
 		sockMu.Unlock()
 
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+		}
 		newPC, derr := relay.DialUDPForRoute(ctx, route, isIPv6, s.dnsRes)
 		if derr != nil {
 			return nil, derr
@@ -215,6 +220,7 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 	payload := *bp
 	defer bufpool.Put(bp)
 
+	var udpCache udpTargetCache
 	nextWait := idleDur
 	for {
 		if user.IsDisabled() {
@@ -254,19 +260,14 @@ func (s *Server) handleTrojanUDP(conn net.Conn, user *stats.UserEntry) {
 		}
 		lastActive.Store(time.Now().UnixNano())
 
-		route := s.aclEng.Load().DecideForNode(s.cfg.NodeID, host, port, "", "")
-		if route.Action == acl.ActionBlock {
-			continue
-		}
-		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
-		dstAddr, err := relay.ResolveUDPTargetForRoute(rctx, host, port, route, s.dnsRes)
+		dstAddr, route, err := s.resolveUDPTargetCached(context.Background(), &udpCache, host, port)
 		if err != nil {
-			rcancel()
-			logger.Debugf("trojan udp resolve %s failed: %v", host, err)
+			if !errors.Is(err, errUDPTargetBlocked) {
+				logger.Debugf("trojan udp resolve %s failed: %v", host, err)
+			}
 			continue
 		}
-		udpConn, derr := getOrDialSocket(rctx, route, dstAddr.IP.To4() == nil)
-		rcancel()
+		udpConn, derr := getOrDialSocket(nil, route, dstAddr.IP.To4() == nil)
 		if derr != nil {
 			logger.Debugf("trojan udp dial %s failed: %v", host, derr)
 			continue
