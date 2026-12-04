@@ -7,9 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -149,6 +152,9 @@ type nodeWorker struct {
 	shutdownFlushTimeout time.Duration
 	startRetryInterval   time.Duration
 	pullIntervalOverride time.Duration
+	pushIntervalOverride time.Duration
+	dyTickInterval       time.Duration
+	intervalUnit         time.Duration
 }
 
 func (w *nodeWorker) trafficTimeout() time.Duration {
@@ -182,17 +188,58 @@ func (w *nodeWorker) retryInterval() time.Duration {
 	return defaultStartRetryInterval
 }
 
+func (w *nodeWorker) unitDuration() time.Duration {
+	if w.intervalUnit > 0 {
+		return w.intervalUnit
+	}
+	return time.Second
+}
+
+func (w *nodeWorker) effectivePullDuration() time.Duration {
+	if w.pullIntervalOverride > 0 {
+		return w.pullIntervalOverride
+	}
+	sec := w.cfg.CheckInterval
+	if !w.cfg.CheckIntervalExplicit && w.curSpec != nil && w.curSpec.PullInterval >= 10 {
+		sec = w.curSpec.PullInterval
+	}
+	if sec < 5 {
+		sec = 60
+	}
+	return time.Duration(sec) * w.unitDuration()
+}
+
+func (w *nodeWorker) effectivePushDuration() time.Duration {
+	if w.pushIntervalOverride > 0 {
+		return w.pushIntervalOverride
+	}
+	sec := w.cfg.SubmitInterval
+	if !w.cfg.SubmitIntervalExplicit && w.curSpec != nil && w.curSpec.PushInterval >= 10 {
+		sec = w.curSpec.PushInterval
+	}
+	if sec < 5 {
+		sec = 60
+	}
+	return time.Duration(sec) * w.unitDuration()
+}
+
 // Agent orchestrates panel synchronization, RCU hot-reload of users & ACLs,
 // atomic traffic push, multi-node aggregation, and Go runtime memory/GC bounds.
 type Agent struct {
-	cfg     *config.Config
-	dnsRes  *dns.Resolver
-	baseACL *acl.Engine
-	aclPool *sharedACLPool
-	workers []*nodeWorker
+	cfg          *config.Config
+	dnsRes       *dns.Resolver
+	baseACL      *acl.Engine
+	aclPool      *sharedACLPool
+	workers      []*nodeWorker
+	httpWarnOnce sync.Once
+	warnf        func(string, ...any)
 }
 
 func NewAgent(cfg *config.Config) (*Agent, error) {
+	return newAgentWithWarn(cfg, logger.Warnf)
+}
+
+func newAgentWithWarn(cfg *config.Config, warnFn func(string, ...any)) (*Agent, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -229,13 +276,48 @@ func NewAgent(cfg *config.Config) (*Agent, error) {
 		})
 	}
 
-	return &Agent{
+	ag := &Agent{
 		cfg:     cfg,
 		dnsRes:  dnsRes,
 		baseACL: baseACL,
 		aclPool: aclPool,
 		workers: workers,
-	}, nil
+		warnf:   warnFn,
+	}
+	ag.warnPlaintextWebAPI()
+	return ag, nil
+}
+
+func plainHTTPWebAPIHost(rawURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "", false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsLoopback() {
+		return "", false
+	}
+	return u.Host, true
+}
+
+func (a *Agent) warnPlaintextWebAPI() {
+	if a == nil || a.cfg == nil {
+		return
+	}
+	host, insecure := plainHTTPWebAPIHost(a.cfg.WebAPIURL)
+	if !insecure {
+		return
+	}
+	a.httpWarnOnce.Do(func() {
+		logFn := a.warnf
+		if logFn == nil {
+			logFn = logger.Warnf
+		}
+		logFn("webapi_url uses plaintext http:// to non-loopback host %q; panel API keys travel unencrypted (use https://)", host)
+	})
 }
 
 func effectiveGCPercent(cfg *config.Config) int {
@@ -247,6 +329,7 @@ func effectiveGCPercent(cfg *config.Config) int {
 }
 
 func (a *Agent) applyRuntimeTuning() {
+	a.warnPlaintextWebAPI()
 	gcPct := effectiveGCPercent(a.cfg)
 	if gcPct > 0 {
 		debug.SetGCPercent(gcPct)
@@ -345,27 +428,37 @@ func (w *nodeWorker) runLoop(ctx context.Context, bootstrapSem chan struct{}) {
 		}
 	}
 
-	pullSec := w.cfg.CheckInterval
-	if w.curSpec != nil && w.curSpec.PullInterval >= 10 && w.cfg.CheckInterval == 60 {
-		pullSec = w.curSpec.PullInterval
-	}
-	pushSec := w.cfg.SubmitInterval
-	if w.curSpec != nil && w.curSpec.PushInterval >= 10 && w.cfg.SubmitInterval == 60 {
-		pushSec = w.curSpec.PushInterval
+	curPullDur := w.effectivePullDuration()
+	curPushDur := w.effectivePushDuration()
+	pullTicker := time.NewTicker(curPullDur)
+	pushTicker := time.NewTicker(curPushDur)
+
+	var dyStop chan struct{}
+	var dyDone chan struct{}
+	if w.cfg.DyLimitEnable {
+		dyStop = make(chan struct{})
+		dyDone = make(chan struct{})
+		dyDur := time.Second
+		if w.dyTickInterval > 0 {
+			dyDur = w.dyTickInterval
+		}
+		go func() {
+			defer close(dyDone)
+			ticker := time.NewTicker(dyDur)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-dyStop:
+					return
+				case <-ticker.C:
+					w.tracker.TickDynamicSpeedLimit()
+				}
+			}
+		}()
 	}
 
-	pullDur := time.Duration(pullSec) * time.Second
-	if w.pullIntervalOverride > 0 {
-		pullDur = w.pullIntervalOverride
-	}
-	pullTicker := time.NewTicker(pullDur)
-	pushTicker := time.NewTicker(time.Duration(pushSec) * time.Second)
-	var dyCh <-chan time.Time
-	var dyTicker *time.Ticker
-	if w.cfg.DyLimitEnable {
-		dyTicker = time.NewTicker(time.Second)
-		dyCh = dyTicker.C
-	}
 	var retryTimer *time.Timer
 	var retryCh <-chan time.Time
 	armRetry := func() {
@@ -399,8 +492,9 @@ func (w *nodeWorker) runLoop(ctx context.Context, bootstrapSem chan struct{}) {
 		stopRetry()
 		pullTicker.Stop()
 		pushTicker.Stop()
-		if dyTicker != nil {
-			dyTicker.Stop()
+		if dyStop != nil {
+			close(dyStop)
+			<-dyDone
 		}
 		w.shutdown()
 	}()
@@ -412,8 +506,6 @@ func (w *nodeWorker) runLoop(ctx context.Context, bootstrapSem chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-dyCh:
-			w.tracker.TickDynamicSpeedLimit()
 		case <-retryCh:
 			retryCh = nil
 			if w.pendingServer != nil && w.curServer == nil {
@@ -434,6 +526,16 @@ func (w *nodeWorker) runLoop(ctx context.Context, bootstrapSem chan struct{}) {
 				} else {
 					logger.Warnf("[node %d] Panel pull failed: %v", w.nodeID, err)
 				}
+			}
+			if nextPull := w.effectivePullDuration(); nextPull != curPullDur {
+				curPullDur = nextPull
+				pullTicker.Reset(curPullDur)
+				logger.Infof("[node %d] Updated panel pull interval to %s", w.nodeID, curPullDur)
+			}
+			if nextPush := w.effectivePushDuration(); nextPush != curPushDur {
+				curPushDur = nextPush
+				pushTicker.Reset(curPushDur)
+				logger.Infof("[node %d] Updated panel push interval to %s", w.nodeID, curPushDur)
 			}
 			if w.pendingServer != nil && w.curServer == nil {
 				armRetry()
@@ -519,6 +621,8 @@ func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) (retErr erro
 		if aclOnlyChanged {
 			w.curSpec = effectiveSpec
 			w.pendingServer.UpdateACL(w.buildACL(effectiveSpec.Routes))
+		} else if newSpec != nil {
+			w.curSpec = effectiveSpec
 		}
 		if usersModified {
 			idx := protocol.BuildUserIndexForCipher(w.curSpec.Protocol, w.curSpec.Cipher, w.curUsers)
@@ -569,6 +673,8 @@ func (w *nodeWorker) syncFromPanel(ctx context.Context, first bool) (retErr erro
 		w.curSpec = effectiveSpec
 		w.curServer.UpdateACL(w.buildACL(effectiveSpec.Routes))
 		logger.Infof("[node %d] Hot-reloaded ACL & panel routes (%d rules)", w.nodeID, len(effectiveSpec.Routes))
+	} else if newSpec != nil && w.curServer != nil {
+		w.curSpec = effectiveSpec
 	}
 
 	if usersModified && w.curServer != nil {

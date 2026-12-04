@@ -52,30 +52,12 @@ func readCPUPercentLocked() float64 {
 	if !sc.Scan() {
 		return 0
 	}
-	fields := strings.Fields(sc.Text())
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return 0
-	}
-	var total, idle uint64
-	for i := 1; i < len(fields); i++ {
-		v, _ := strconv.ParseUint(fields[i], 10, 64)
-		total += v
-		if i == 4 || i == 5 { // idle + iowait
-			idle += v
-		}
-	}
-
-	dTotal := total - prevTotal
-	dIdle := idle - prevIdle
-	prevTotal = total
-	prevIdle = idle
-	if dTotal == 0 || dIdle > dTotal {
+	pct, nextTotal, nextIdle, ok := parseProcStatCPU(sc.Text(), prevTotal, prevIdle, cachedStat.CPU)
+	if !ok {
 		return cachedStat.CPU
 	}
-	pct := float64(dTotal-dIdle) * 100.0 / float64(dTotal)
-	if pct > 100 {
-		pct = 100
-	}
+	prevTotal = nextTotal
+	prevIdle = nextIdle
 	return pct
 }
 

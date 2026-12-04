@@ -2,6 +2,7 @@ package stats
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -15,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -918,7 +920,8 @@ func (t *Tracker) harvestRetiredLocked(batch []TrafficDelta, now time.Time) []Tr
 	return batch
 }
 
-// HarvestTraffic atomically swaps out non-zero upload/download byte counters (including kicked users' final bytes).
+// HarvestTraffic atomically swaps out non-zero upload/download byte counters (including kicked users' final bytes),
+// coalescing multiple deltas for the same UserID in deterministic ascending UserID order.
 func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 	var batch []TrafficDelta
 	t.retiredMu.Lock()
@@ -930,8 +933,6 @@ func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 	t.retiredMu.Unlock()
 
 	t.mu.RLock()
-	defer t.mu.RUnlock()
-
 	for id, u := range t.users {
 		up := u.upBytes.Swap(0)
 		down := u.downBytes.Swap(0)
@@ -950,7 +951,29 @@ func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 			Download: down,
 		})
 	}
-	return batch
+	t.mu.RUnlock()
+
+	return coalesceTrafficDeltas(batch)
+}
+
+func coalesceTrafficDeltas(batch []TrafficDelta) []TrafficDelta {
+	if len(batch) <= 1 {
+		return batch
+	}
+	slices.SortFunc(batch, func(a, b TrafficDelta) int {
+		return cmp.Compare(a.UserID, b.UserID)
+	})
+	w := 0
+	for i := 1; i < len(batch); i++ {
+		if batch[i].UserID == batch[w].UserID {
+			batch[w].Upload += batch[i].Upload
+			batch[w].Download += batch[i].Download
+		} else {
+			w++
+			batch[w] = batch[i]
+		}
+	}
+	return batch[:w+1]
 }
 
 // RollbackTraffic restores harvested bytes if pushing to the panel fails.
@@ -1362,6 +1385,8 @@ func writeRESP(w net.Conn, args ...string) (int, error) {
 	return w.Write([]byte(sb.String()))
 }
 
+const maxRESPBulkBytes = 4 * 1024 * 1024
+
 func readRESPLine(br *bufio.Reader) (string, error) {
 	line, err := br.ReadString('\n')
 	if err != nil {
@@ -1371,11 +1396,22 @@ func readRESPLine(br *bufio.Reader) (string, error) {
 		return line, errors.New(strings.TrimSpace(line[1:]))
 	}
 	if strings.HasPrefix(line, "$") {
-		n, _ := strconv.Atoi(strings.TrimSpace(line[1:]))
+		n, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+		if err != nil {
+			return "", fmt.Errorf("invalid redis bulk string length: %w", err)
+		}
+		if n < -1 || n > maxRESPBulkBytes {
+			return "", fmt.Errorf("redis bulk string length %d out of range", n)
+		}
 		if n >= 0 {
 			buf := make([]byte, n+2)
-			_, err = io.ReadFull(br, buf)
-			return string(buf[:n]), err
+			if _, err = io.ReadFull(br, buf); err != nil {
+				return "", err
+			}
+			if buf[n] != '\r' || buf[n+1] != '\n' {
+				return "", errors.New("invalid redis bulk string framing")
+			}
+			return string(buf[:n]), nil
 		}
 	}
 	return strings.TrimSpace(line), nil

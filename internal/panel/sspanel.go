@@ -755,7 +755,14 @@ func (c *SSPanelClient) PushTraffic(ctx context.Context, batch []stats.TrafficDe
 		D      int64 `json:"d"`
 	}
 	rows := make([]row, 0, len(batch))
+	idxByUser := make(map[int]int, len(batch))
 	for _, b := range batch {
+		if idx, ok := idxByUser[b.UserID]; ok {
+			rows[idx].U += b.Upload
+			rows[idx].D += b.Download
+			continue
+		}
+		idxByUser[b.UserID] = len(rows)
 		rows = append(rows, row{UserID: b.UserID, U: b.Upload, D: b.Download})
 	}
 	return c.doPost(ctx, c.modURL("/mod_mu/users/traffic", true), map[string]any{"data": rows})
@@ -803,7 +810,7 @@ func (c *SSPanelClient) doGet(ctx context.Context, fullURL, ifNoneMatch string) 
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := getRedirectSafeClient(c.http).Do(req)
 	if err != nil {
 		return nil, "", 0, redactErr(err)
 	}
@@ -860,7 +867,7 @@ func (c *SSPanelClient) doPost(ctx context.Context, fullURL string, v any) error
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		return redactErr(err)
 	}

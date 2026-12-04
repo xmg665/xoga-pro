@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +68,45 @@ type SystemStatus struct {
 	UptimeSec uint64
 }
 
+// parseProcStatCPU computes CPU usage percentage from a Linux `/proc/stat` aggregate `cpu` line.
+// Only fields[1..min(len-1, 8)] (`user..steal`) are summed because Linux already accounts `guest`
+// (fields[9]) inside `user` and `guest_nice` (fields[10]) inside `nice`.
+func parseProcStatCPU(line string, prevTotal, prevIdle uint64, fallbackCPU float64) (cpuPct float64, nextTotal, nextIdle uint64, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return fallbackCPU, prevTotal, prevIdle, false
+	}
+	lastIdx := min(len(fields)-1, 8)
+	var total, idle uint64
+	for i := 1; i <= lastIdx; i++ {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			return fallbackCPU, prevTotal, prevIdle, false
+		}
+		total += v
+		if i == 4 || i == 5 { // idle + iowait
+			idle += v
+		}
+	}
+	// First sample since process start (prevTotal == 0) or NO_HZ / CPU hotplug counter regression:
+	// record the new baseline without reporting boot-lifetime averages or uint64 wraparound spikes.
+	if prevTotal == 0 || total <= prevTotal || idle < prevIdle {
+		return fallbackCPU, total, idle, true
+	}
+	dTotal := total - prevTotal
+	dIdle := idle - prevIdle
+	if dIdle > dTotal {
+		return fallbackCPU, total, idle, true
+	}
+	pct := float64(dTotal-dIdle) * 100.0 / float64(dTotal)
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	return pct, total, idle, true
+}
+
 // AliveList captures cluster-wide active device state returned by `/alivelist`
 // (either IP slices from V2Board or integer device counts from Xboard / NewV2Board).
 type AliveList struct {
@@ -103,6 +144,73 @@ func NewClientWithHTTP(cfg *config.Config, httpCli *http.Client) (Client, error)
 	}
 }
 
+const maxPanelRedirectHops = 5
+
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func panelCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 || len(via) > maxPanelRedirectHops {
+		return http.ErrUseLastResponse
+	}
+	if req == nil || req.URL == nil || via[0] == nil || via[0].URL == nil {
+		return http.ErrUseLastResponse
+	}
+	orig := via[0].URL
+	target := req.URL
+	origScheme := strings.ToLower(orig.Scheme)
+	targetScheme := strings.ToLower(target.Scheme)
+	if (origScheme != "http" && origScheme != "https") || (targetScheme != "http" && targetScheme != "https") {
+		return http.ErrUseLastResponse
+	}
+	prevURL := via[len(via)-1].URL
+	if (origScheme == "https" || (prevURL != nil && strings.EqualFold(prevURL.Scheme, "https"))) && targetScheme != "https" {
+		return http.ErrUseLastResponse
+	}
+	origHost := orig.Hostname()
+	if origHost == "" || !strings.EqualFold(target.Hostname(), origHost) {
+		return http.ErrUseLastResponse
+	}
+	origPort := effectiveURLPort(orig)
+	targetPort := effectiveURLPort(target)
+	if origPort == "" || targetPort == "" {
+		return http.ErrUseLastResponse
+	}
+	samePort := origPort == targetPort
+	defaultHTTPSUpgrade := origScheme == "http" && targetScheme == "https" && origPort == "80" && targetPort == "443"
+	if !samePort && !defaultHTTPSUpgrade {
+		return http.ErrUseLastResponse
+	}
+	req.Header.Del("Referer")
+	return nil
+}
+
+func getRedirectSafeClient(base *http.Client) *http.Client {
+	if base == nil {
+		return NewKeepAliveHTTPClient(2)
+	}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	cp := *base
+	cp.CheckRedirect = panelCheckRedirect
+	return &cp
+}
+
 // NewKeepAliveHTTPClient constructs a low-memory HTTP/1.1 & HTTP/2 client reusing persistent
 // TCP/TLS connections across polling ticks so multi-node instances avoid repeated TLS handshakes.
 func NewKeepAliveHTTPClient(maxPerHost int) *http.Client {
@@ -128,24 +236,8 @@ func NewKeepAliveHTTPClient(maxPerHost int) *http.Client {
 		},
 	}
 	return &http.Client{
-		Transport: tr,
-		Timeout:   45 * time.Second,
-		// Only follow same-host redirects without HTTPS->HTTP downgrade (and never
-		// forward Referer) so API keys/tokens in URL query params cannot leak to
-		// third-party hosts while legitimate http->https panel redirects still work.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 || len(via) == 0 {
-				return http.ErrUseLastResponse
-			}
-			orig := via[0].URL
-			if !strings.EqualFold(req.URL.Hostname(), orig.Hostname()) {
-				return http.ErrUseLastResponse
-			}
-			if strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return http.ErrUseLastResponse
-			}
-			req.Header.Del("Referer")
-			return nil
-		},
+		Transport:     tr,
+		Timeout:       45 * time.Second,
+		CheckRedirect: panelCheckRedirect,
 	}
 }
