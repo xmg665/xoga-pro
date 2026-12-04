@@ -26,18 +26,39 @@ var (
 	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 	reservedPrefix  = netip.MustParsePrefix("240.0.0.0/4")
 
+	// IPv6 prefixes that embed (or translate to) an IPv4 destination.
+	nat64WKPPrefix   = netip.MustParsePrefix("64:ff9b::/96")   // RFC 6052 well-known NAT64 prefix (IPv4 in last 32 bits)
+	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48") // RFC 8215 local-use NAT64 prefix (never globally routable)
+	sixToFourPrefix  = netip.MustParsePrefix("2002::/16")      // RFC 3056 6to4 (IPv4 in bits 16..47)
+	v4CompatPrefix   = netip.MustParsePrefix("::/96")          // deprecated IPv4-compatible IPv6 (IPv4 in last 32 bits)
+
 	errRoutesEmpty = errors.New("empty routes.toml")
 )
 
 // IsReservedOrPrivateIP reports whether ip belongs to loopback, RFC1918 private, link-local,
 // unspecified/this-network (`0.0.0.0/8`, `::`), multicast, RFC6598 CGNAT (`100.64.0.0/10`,
 // cloud metadata `100.100.100.200`), RFC2544 benchmark/Fake-IP (`198.18.0.0/15`), or Class E
-// reserved (`240.0.0.0/4`) space.
+// reserved (`240.0.0.0/4`) space. IPv6 addresses that embed an IPv4 destination (IPv4-mapped
+// `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, and 6to4 `2002::/16`) are
+// checked against the embedded IPv4 address, and the local-use NAT64 prefix `64:ff9b:1::/48`
+// is always treated as private, so `ban_private_ip` cannot be bypassed via IPv6 translation.
 func IsReservedOrPrivateIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
+	if ip.Is6() {
+		if nat64LocalPrefix.Contains(ip) {
+			return true
+		}
+		b := ip.As16()
+		switch {
+		case nat64WKPPrefix.Contains(ip), v4CompatPrefix.Contains(ip) && !ip.IsUnspecified() && !ip.IsLoopback():
+			return IsReservedOrPrivateIP(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+		case sixToFourPrefix.Contains(ip):
+			return IsReservedOrPrivateIP(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}))
+		}
+	}
 	if ip.IsPrivate() ||
 		ip.IsLoopback() ||
 		ip.IsLinkLocalUnicast() ||
@@ -204,7 +225,12 @@ type Engine struct {
 	whiteStat fileStat
 	blockStat fileStat
 	routeStat fileStat
-	lastCheck atomic.Int64
+	// pendingRouteClear records the stat of a routes.toml that parsed to zero routes while
+	// file routes were active; the clear is applied only once the same stat is observed again
+	// on a later reload, so transient truncation (`> routes.toml` followed by a write) never
+	// wipes active routes while an intentional, stable clear still takes effect.
+	pendingRouteClear fileStat
+	lastCheck         atomic.Int64
 }
 
 func NewEngine(forbidBT bool, whitePath, blockPath, routesPath string, panelRoutes []DynamicRoute) *Engine {
@@ -311,16 +337,27 @@ func (e *Engine) reloadNow(initial bool) {
 			appliedAny = true
 		} else {
 			parsed, explicitlyDisabled, rerr := parseRoutesTOMLFile(e.routesPath)
+			zeroRoutes := !explicitlyDisabled && len(parsed) == 0 && (rerr == nil || errors.Is(rerr, errRoutesEmpty))
+			if !zeroRoutes {
+				e.pendingRouteClear = fileStat{}
+			}
 			switch {
 			case rerr != nil && errors.Is(rerr, os.ErrNotExist):
 				e.routeStat = fileStat{}
 				appliedAny = true
-			case !initial && len(prevFileRoutes) > 0 && (rerr != nil || (!explicitlyDisabled && len(parsed) == 0)):
-				reason := "produced 0 routes"
-				if rerr != nil {
-					reason = rerr.Error()
-				}
-				logger.Warnf("routes.toml reload skipped (%s); retaining %d previous route rules", reason, len(prevFileRoutes))
+			case !initial && len(prevFileRoutes) > 0 && zeroRoutes && e.pendingRouteClear.exists && e.pendingRouteClear == rStat:
+				// Stable across two reload checks: an intentional clear, not a partial write.
+				logger.Infof("routes.toml now defines 0 routes; clearing %d previous route rules", len(prevFileRoutes))
+				e.pendingRouteClear = fileStat{}
+				sn.fileRoutes = nil
+				e.routeStat = rStat
+				appliedAny = true
+			case !initial && len(prevFileRoutes) > 0 && zeroRoutes:
+				logger.Warnf("routes.toml reload produced 0 routes; retaining %d previous route rules until the file is confirmed unchanged on the next reload", len(prevFileRoutes))
+				e.pendingRouteClear = rStat
+				sn.fileRoutes = prevFileRoutes
+			case !initial && len(prevFileRoutes) > 0 && rerr != nil:
+				logger.Warnf("routes.toml reload skipped (%s); retaining %d previous route rules", rerr.Error(), len(prevFileRoutes))
 				sn.fileRoutes = prevFileRoutes
 			case rerr != nil && !errors.Is(rerr, errRoutesEmpty):
 				logger.Warnf("routes.toml parse failed (%v); retaining previous route rules", rerr)
@@ -1033,7 +1070,7 @@ func parseRoutesTOMLFile(path string) ([]compiledRule, bool, error) {
 		} else if len(d.outs) == 1 && d.outs[0].Type == "direct" && d.outs[0].ListenIPv4 == "" && d.outs[0].ListenIPv6 == "" && d.outs[0].ListenStrategy == "" {
 			act = ActionDirect
 		} else if len(d.outs) == 0 {
-			logger.Warnf("routes.toml: skipping route %q with unresolved outbound (tag=%q outbound=%q)", name, d.outTag, d.outbound)
+			logger.Warnf("routes.toml: skipping route %q with unresolved outbound (tag=%q outbound=%q)", name, d.outTag, redactOutboundRef(d.outbound))
 			continue
 		}
 
@@ -1049,6 +1086,35 @@ func parseRoutesTOMLFile(path string) ([]compiledRule, bool, error) {
 		return nil, true, nil
 	}
 	return compiled, false, nil
+}
+
+// redactOutboundRef strips credentials (URL userinfo such as `ss://method:pass@host` or
+// `socks5://user:pass@host`), query strings (`?password=`, `?uuid=`) and fragments from an
+// outbound reference before it is logged. It is purely string-based so it also works for
+// references that url.Parse rejects.
+func redactOutboundRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return s
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i] + "?REDACTED"
+	}
+	prefix, rest := "", s
+	if i := strings.Index(s, "://"); i >= 0 {
+		prefix, rest = s[:i+3], s[i+3:]
+	}
+	authEnd := strings.IndexAny(rest, "/?")
+	if authEnd < 0 {
+		authEnd = len(rest)
+	}
+	if at := strings.LastIndexByte(rest[:authEnd], '@'); at >= 0 {
+		rest = "REDACTED@" + rest[at+1:]
+	} else if prefix != "" && !strings.ContainsAny(rest[:authEnd], ".:[") && authEnd == len(rest) {
+		// Opaque base64 share links (e.g. `ss://BASE64`) embed credentials in the host part.
+		rest = "REDACTED"
+	}
+	return prefix + rest
 }
 
 func applyOutboundKV(out *OutboundNode, k, v string) {

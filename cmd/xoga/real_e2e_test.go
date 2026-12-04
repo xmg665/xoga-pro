@@ -353,6 +353,7 @@ check_interval=60
 submit_interval=60
 log_level=info
 gc_percent=75
+ban_private_ip=false
 `, panelSrv.URL, remoteDNSSrv.URL)
 	if err := os.WriteFile(confPath, []byte(confText), 0600); err != nil {
 		t.Fatal(err)

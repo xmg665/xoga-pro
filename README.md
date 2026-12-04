@@ -148,6 +148,10 @@ force_close_ssl=false        # 设为 true 强制关闭本地 TLS，便于前置
 
 # 中转与全局设备限制
 proxy_protocol=false         # 开启后自动解析 PROXY Protocol v1/v2 获取真实客户端 IP
+proxy_protocol_trusted_cidrs= # 仅接受这些中转 IP/CIDR 发来的 PROXY 头 (逗号分隔)；其他来源按原始连接处理，force_proxy_protocol=true 时直接拒绝。留空=接受任何来源 (可被伪造，启动告警)
+trusted_proxy_cidrs=         # 信任其 X-Forwarded-For / X-Real-IP / CF-Connecting-IP 的 L7 反代/CDN。默认仅信任本机 127.0.0.1/::1；
+                             # Docker 网桥或内网反代需填写其网段 (如 172.17.0.0/16) 或 private (全部内网段)，CDN 可填 cloudflare
+ban_private_ip=true          # 禁止访问内网/本机/云元数据/NAT64/6to4 内嵌保留地址 (默认 true，确需时显式设为 false)
 device_limit_enable=false    # 是否开启在线设备/IP 数量限制 (默认 false 关闭；设为 true 时生效)
 user_conn_limit=0            # 单用户在线 IP 数限制 (device_limit_enable=true 时生效，0 跟随面板 device_limit)
 user_speed_limit=0           # 单用户限速 Mbps (0 跟随面板 speed_limit)
@@ -168,7 +172,13 @@ mem_limit_mb=128             # Go 运行时 GOMEMLIMIT 软内存上限 (MiB)
 gc_percent=50                # GOGC 回收百分比，降低常驻堆体积
 conn_idle_sec=300            # 空闲 TCP 连接回收秒数
 udp_idle_sec=60              # 空闲 UDP 会话回收秒数
+pprof_addr=                  # 可选 pprof 诊断地址，仅允许回环地址 (如 127.0.0.1:16060)
+pprof_allow_non_loopback=false # 设为 true 才允许 pprof 监听非回环地址 (会暴露内存快照，不推荐)
 ```
+
+> **安全默认值变更**：`ban_private_ip` 现默认为 `true`（需要让用户访问内网时请显式设为 `false` 或在 `whiteList` 中放行）；WebSocket 不再默认信任来自内网地址的转发头（本机回环反代不受影响，Docker/内网反代请配置 `trusted_proxy_cidrs=private` 或具体网段）；`pprof_addr` 仅允许回环地址。
+
+```ini
 
 ---
 
