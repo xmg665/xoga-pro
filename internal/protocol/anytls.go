@@ -183,9 +183,11 @@ func (s *Server) handleAnyTLS(conn net.Conn) {
 				_ = sess.writeFrame(anytlsCmdAlert, 0, []byte("cmdSettings required before cmdSYN"))
 				return
 			}
-			st := sess.openStream(streamID)
+			st, oerr := sess.openStream(streamID)
 			if st != nil {
 				go sess.serveStream(st)
+			} else {
+				sess.rejectSYN(streamID, oerr)
 			}
 
 		case anytlsCmdPSH:
@@ -244,6 +246,46 @@ type anytlsSession struct {
 
 	streamsMu sync.RWMutex
 	streams   map[uint32]*anytlsStream
+
+	// Receive-side backpressure state (see anytlsStream.pushRx).
+	rxBuffered atomic.Int64                 // bytes buffered across all streams, not yet Read
+	rxDrainSeq atomic.Uint64                // bumped on every successful stream Read (progress)
+	rxWaiter   atomic.Pointer[anytlsStream] // stream the session reader is blocked on, if any
+}
+
+// AnyTLS receive buffering limits.
+const (
+	anytlsStreamRxCap     = 256 << 10 // per-stream unread bytes before the session reader blocks
+	anytlsSessionRxBudget = 8 << 20   // per-session unread bytes across all streams
+	anytlsMaxStreams      = 1024
+)
+
+var (
+	// anytlsRxStallTimeout: a blocked session reader kills the target stream if no stream of the
+	// session drained any data for this long (wedged consumer), so the session cannot hang forever.
+	anytlsRxStallTimeout = 30 * time.Second
+	// anytlsRxPollInterval: how often a blocked session reader re-checks session/user state that
+	// is not signalled through the stream condition variable.
+	anytlsRxPollInterval = time.Second
+	// anytlsStreamHandshakeTimeout bounds reading a stream's SOCKS address (and UoT v2 header).
+	anytlsStreamHandshakeTimeout = 12 * time.Second
+)
+
+// wakeRxWaiter wakes the session reader if it is blocked in pushRx on a stream other than self.
+// Must be called WITHOUT holding self.rxMu.
+func (s *anytlsSession) wakeRxWaiter(self *anytlsStream) {
+	if w := s.rxWaiter.Load(); w != nil && w != self {
+		w.wakeRx()
+	}
+}
+
+// markClosed flags the session closed, closes the conn and wakes a blocked session reader.
+func (s *anytlsSession) markClosed() {
+	s.closed.Store(true)
+	_ = s.conn.Close()
+	if w := s.rxWaiter.Load(); w != nil {
+		w.wakeRx()
+	}
 }
 
 func (s *anytlsSession) enqueueCtrl(cmd byte, streamID uint32, data []byte) {
@@ -254,8 +296,7 @@ func (s *anytlsSession) enqueueCtrl(cmd byte, streamID uint32, data []byte) {
 	case s.ctrlCh <- anytlsCtrlFrame{cmd: cmd, streamID: streamID, data: data}:
 	default:
 		// Control queue saturated (stalled peer) -> close session cleanly rather than deadlocking reader!
-		s.closed.Store(true)
-		_ = s.conn.Close()
+		s.markClosed()
 	}
 }
 
@@ -297,26 +338,48 @@ func (s *anytlsSession) writeFrame(cmd byte, streamID uint32, data []byte) error
 	}
 	if err != nil {
 		// Prevent subsequent stream writes from injecting headers into a partially-written frame!
-		s.closed.Store(true)
-		_ = s.conn.Close()
+		s.markClosed()
 	} else {
 		s.lastActive.Store(time.Now().UnixNano())
 	}
 	return err
 }
 
-func (s *anytlsSession) openStream(id uint32) *anytlsStream {
+func (s *anytlsSession) openStream(id uint32) (*anytlsStream, error) {
 	s.streamsMu.Lock()
 	defer s.streamsMu.Unlock()
-	if s.closed.Load() || len(s.streams) >= 1024 {
-		return nil
+	if s.closed.Load() {
+		return nil, net.ErrClosed
 	}
 	if _, dup := s.streams[id]; dup {
-		return nil
+		return nil, errAnyTLSDupStream
+	}
+	if len(s.streams) >= anytlsMaxStreams {
+		return nil, errAnyTLSTooManyStreams
 	}
 	st := newAnyTLSStream(s, id)
 	s.streams[id] = st
-	return st
+	return st, nil
+}
+
+var (
+	errAnyTLSDupStream      = errors.New("duplicate stream id")
+	errAnyTLSTooManyStreams = errors.New("too many streams in session")
+)
+
+// rejectSYN tells the client a cmdSYN was refused so it does not wait for a stream that will
+// never be served: v2 clients get cmdSYNACK carrying the error text, v1 clients get cmdFIN.
+// Duplicate SYNs are intentionally ignored (as upstream sing-anytls does): any reply would be
+// keyed by the same stream id and would tear down the live stream on the client.
+func (s *anytlsSession) rejectSYN(id uint32, err error) {
+	if err == nil || errors.Is(err, errAnyTLSDupStream) || errors.Is(err, net.ErrClosed) {
+		return
+	}
+	if s.peerVersion.Load() >= 2 {
+		s.enqueueCtrl(anytlsCmdSYNACK, id, []byte(err.Error()))
+	} else {
+		s.enqueueCtrl(anytlsCmdFIN, id, nil)
+	}
 }
 
 func (s *anytlsSession) getStream(id uint32) *anytlsStream {
@@ -373,7 +436,7 @@ func (s *anytlsSession) serveStream(st *anytlsStream) {
 	}
 	defer s.user.ReleaseSubStream()
 
-	_ = st.SetReadDeadline(time.Now().Add(12 * time.Second))
+	_ = st.SetReadDeadline(time.Now().Add(anytlsStreamHandshakeTimeout))
 	destHost, destPort, err := parseSOCKS5Addr(st)
 	if err != nil {
 		if s.peerVersion.Load() >= 2 {
@@ -381,15 +444,17 @@ func (s *anytlsSession) serveStream(st *anytlsStream) {
 		}
 		return
 	}
-	_ = st.SetReadDeadline(time.Time{})
 
 	if destHost == uotMagicV2 || destHost == uotMagicLegacy {
+		// Keep the handshake read deadline armed: handleUoTStream clears it only after the
+		// UoT v2 request header is parsed, so a silent client cannot pin the stream slot forever.
 		if s.peerVersion.Load() >= 2 {
 			_ = s.writeFrame(anytlsCmdSYNACK, st.id, nil)
 		}
 		s.handleUoTStream(st, destHost == uotMagicV2)
 		return
 	}
+	_ = st.SetReadDeadline(time.Time{})
 
 	// Pre-check forbidden_ports (and domain-level ACL when domain_sniff cannot rewrite an IP literal)
 	// so blocked targets receive clean v2 SYNACK error immediately without blocking Fake-IP / GFW-poisoned SNI.
@@ -449,6 +514,7 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 	var fixedPort uint16
 
 	if isV2 {
+		// The caller left a handshake read deadline armed; it bounds this header read.
 		var hdr [1]byte
 		if _, err := io.ReadFull(st, hdr[:]); err != nil {
 			return
@@ -460,6 +526,8 @@ func (s *anytlsSession) handleUoTStream(st *anytlsStream, isV2 bool) {
 			return
 		}
 	}
+	// Header parsed: the per-packet loop below manages its own idle deadlines.
+	_ = st.SetReadDeadline(time.Time{})
 
 	idleDur := s.srv.udpIdleDur(10*time.Second, 60*time.Second)
 
@@ -797,25 +865,114 @@ func newAnyTLSStream(sess *anytlsSession, id uint32) *anytlsStream {
 }
 
 func (s *anytlsStream) pushRx(data []byte) {
-	var overflow bool
-	s.rxMu.Lock()
-	if !s.peerEOF && !s.localClose {
-		// Cap per-stream unread buffer at 256 KiB; abort stream cleanly on overflow instead of silently corrupting middle bytes!
-		if s.rxBuf.Len()+len(data) <= 256*1024 {
-			_, _ = s.rxBuf.Write(data)
-		} else {
-			s.peerEOF = true
-			s.localClose = true
-			s.rxBuf.Reset()
-			overflow = true
-		}
+	if len(data) == 0 {
+		return
 	}
+	sess := s.sess
+	n := len(data)
+
+	s.rxMu.Lock()
+	if s.localClose || s.peerEOF {
+		// Closed locally (or already finished): drop rather than block the session reader.
+		s.rxMu.Unlock()
+		return
+	}
+	if s.rxFitsLocked(n) {
+		s.appendRxLocked(data)
+		s.rxMu.Unlock()
+		return
+	}
+	s.rxMu.Unlock()
+
+	// Slow path: backpressure. Block the session reader (which stops reading the TLS conn, so
+	// TCP flow control throttles the client) until this stream drains, matching sing-anytls.
+	// Other streams of the session stall meanwhile. The wait is bounded by:
+	//   - local Close / peer FIN / session close (all broadcast rxCond or are polled),
+	//   - user disable (polled),
+	//   - anytlsRxStallTimeout without ANY drain progress on the session -> kill this stream.
+	sess.rxWaiter.Store(s)
+	defer sess.rxWaiter.CompareAndSwap(s, nil)
+
+	lastSeq := sess.rxDrainSeq.Load()
+	stallDeadline := time.Now().Add(anytlsRxStallTimeout)
+
+	s.rxMu.Lock()
+	var poke *time.Timer
+	pokeStopped := false
+	poke = time.AfterFunc(anytlsRxPollInterval, func() {
+		s.rxMu.Lock()
+		if !pokeStopped {
+			s.rxCond.Broadcast()
+			poke.Reset(anytlsRxPollInterval)
+		}
+		s.rxMu.Unlock()
+	})
+	kill := false
+	for {
+		if s.localClose || s.peerEOF || sess.closed.Load() || sess.user.IsDisabled() {
+			break // drop
+		}
+		if s.rxFitsLocked(n) {
+			s.appendRxLocked(data)
+			break
+		}
+		now := time.Now()
+		if seq := sess.rxDrainSeq.Load(); seq != lastSeq {
+			lastSeq = seq
+			stallDeadline = now.Add(anytlsRxStallTimeout)
+		} else if !now.Before(stallDeadline) {
+			kill = true
+			break
+		}
+		s.rxCond.Wait()
+	}
+	pokeStopped = true
+	poke.Stop()
+	if kill {
+		// Consumer wedged: abort only this stream (error to the local reader, FIN to the peer)
+		// so the rest of the session can make progress again.
+		s.peerEOF = true
+		s.localClose = true
+		s.resetRxLocked()
+		s.rxCond.Broadcast()
+	}
+	s.rxMu.Unlock()
+	if kill {
+		sess.removeStream(s)
+		sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
+	}
+}
+
+// rxFitsLocked reports whether n more bytes may be buffered without exceeding the per-stream cap
+// or the per-session budget. A frame is always admitted into an empty session so a single frame
+// can never deadlock. Caller holds rxMu.
+func (s *anytlsStream) rxFitsLocked(n int) bool {
+	if s.rxBuf.Len()+n > anytlsStreamRxCap {
+		return false
+	}
+	used := s.sess.rxBuffered.Load()
+	return used == 0 || used+int64(n) <= anytlsSessionRxBudget
+}
+
+func (s *anytlsStream) appendRxLocked(data []byte) {
+	_, _ = s.rxBuf.Write(data)
+	s.sess.rxBuffered.Add(int64(len(data)))
+	s.rxCond.Broadcast()
+}
+
+// resetRxLocked discards buffered data and returns it to the session budget. Caller holds rxMu.
+func (s *anytlsStream) resetRxLocked() {
+	if l := s.rxBuf.Len(); l > 0 {
+		s.sess.rxBuffered.Add(-int64(l))
+	}
+	s.rxBuf = bytes.Buffer{}
+}
+
+// wakeRx wakes any goroutine waiting on this stream's rxCond (e.g. a blocked pushRx).
+func (s *anytlsStream) wakeRx() {
+	s.rxMu.Lock()
 	s.rxCond.Broadcast()
 	s.rxMu.Unlock()
-	if overflow {
-		s.sess.removeStream(s)
-		s.sess.enqueueCtrl(anytlsCmdFIN, s.id, nil)
-	}
 }
 
 func (s *anytlsStream) markPeerEOF() {
@@ -827,23 +984,33 @@ func (s *anytlsStream) markPeerEOF() {
 
 func (s *anytlsStream) Read(p []byte) (int, error) {
 	s.rxMu.Lock()
-	defer s.rxMu.Unlock()
-
 	for s.rxBuf.Len() == 0 {
 		if s.localClose {
+			s.rxMu.Unlock()
 			return 0, net.ErrClosed
 		}
 		if s.peerEOF {
+			s.rxMu.Unlock()
 			return 0, io.EOF
 		}
 		if s.timedOut {
+			s.rxMu.Unlock()
 			return 0, context.DeadlineExceeded
 		}
 		s.rxCond.Wait()
 	}
 	n, err := s.rxBuf.Read(p)
+	if n > 0 {
+		s.sess.rxBuffered.Add(-int64(n))
+		s.sess.rxDrainSeq.Add(1)
+		s.rxCond.Broadcast() // wake a pushRx blocked on this stream's cap
+	}
 	if s.rxBuf.Len() == 0 && s.rxBuf.Cap() > 16384 {
 		s.rxBuf = bytes.Buffer{}
+	}
+	s.rxMu.Unlock()
+	if n > 0 {
+		s.sess.wakeRxWaiter(s)
 	}
 	return n, err
 }
@@ -890,9 +1057,11 @@ func (s *anytlsStream) Close() error {
 	if s.readTimer != nil {
 		s.readTimer.Stop()
 	}
-	s.rxBuf.Reset()
+	s.resetRxLocked()
 	s.rxCond.Broadcast()
 	s.rxMu.Unlock()
+	// Freed session budget may unblock a pushRx waiting on another stream.
+	s.sess.wakeRxWaiter(s)
 	return nil
 }
 

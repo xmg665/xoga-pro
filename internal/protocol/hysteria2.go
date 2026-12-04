@@ -469,7 +469,137 @@ type hy2FragAssembly struct {
 	got     uint8
 	addr    string
 	parts   [][]byte
+	bytes   int // sum of len(parts[i]) currently buffered
 	created time.Time
+}
+
+const (
+	// hy2FragMaxPending bounds in-flight reassemblies per QUIC connection.
+	hy2FragMaxPending = 128
+	// hy2FragMaxBytes bounds total buffered fragment payload per QUIC connection
+	// (previously only the entry count was bounded: 128 x 255 x ~1.2 KiB ~= 40 MB).
+	hy2FragMaxBytes = 2 << 20
+	// hy2FragMaxPacket rejects reassemblies that can never be a valid UDP payload.
+	hy2FragMaxPacket = 65535
+	hy2FragTTL       = 5 * time.Second
+)
+
+// hy2FragReassembler reassembles fragmented Hysteria2 UDP messages under a per-connection
+// entry and byte budget, evicting the OLDEST pending packets first when over budget.
+// It is not goroutine-safe; callers serialise access.
+type hy2FragReassembler struct {
+	frags    map[uint64]*hy2FragAssembly
+	total    int
+	maxBytes int
+	maxCount int
+	ttl      time.Duration
+}
+
+func newHy2FragReassembler() *hy2FragReassembler {
+	return &hy2FragReassembler{
+		frags:    make(map[uint64]*hy2FragAssembly),
+		maxBytes: hy2FragMaxBytes,
+		maxCount: hy2FragMaxPending,
+		ttl:      hy2FragTTL,
+	}
+}
+
+func (r *hy2FragReassembler) remove(key uint64, fa *hy2FragAssembly) {
+	if cur, ok := r.frags[key]; ok && cur == fa {
+		delete(r.frags, key)
+		r.total -= fa.bytes
+	}
+}
+
+// evictOldest drops the oldest pending reassembly other than keep; returns false if none.
+func (r *hy2FragReassembler) evictOldest(keep uint64) bool {
+	var oldestKey uint64
+	var oldest *hy2FragAssembly
+	for k, fa := range r.frags {
+		if k == keep {
+			continue
+		}
+		if oldest == nil || fa.created.Before(oldest.created) {
+			oldestKey, oldest = k, fa
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	r.remove(oldestKey, oldest)
+	return true
+}
+
+func (r *hy2FragReassembler) expire(now time.Time) {
+	for k, fa := range r.frags {
+		if now.Sub(fa.created) > r.ttl {
+			r.remove(k, fa)
+		}
+	}
+}
+
+// add buffers one fragment. When the packet is complete it returns the merged payload,
+// the (last non-empty) address and done=true.
+func (r *hy2FragReassembler) add(sessID uint32, pktID uint16, fragID, fragCnt uint8, addr string, payload []byte) (string, []byte, bool) {
+	if fragCnt <= 1 || fragID >= fragCnt {
+		return "", nil, false
+	}
+	now := time.Now()
+	key := uint64(sessID)<<32 | uint64(pktID)
+	fa, ok := r.frags[key]
+	if ok && (fa.count != fragCnt || now.Sub(fa.created) > r.ttl) {
+		r.remove(key, fa)
+		ok = false
+	}
+	if !ok {
+		if len(r.frags) >= r.maxCount {
+			r.expire(now)
+			for len(r.frags) >= r.maxCount && r.evictOldest(key) {
+			}
+		}
+		fa = &hy2FragAssembly{
+			pktID:   pktID,
+			count:   fragCnt,
+			addr:    addr,
+			parts:   make([][]byte, fragCnt),
+			created: now,
+		}
+		r.frags[key] = fa
+	}
+	if fa.parts[fragID] == nil {
+		if fa.bytes+len(payload) > hy2FragMaxPacket {
+			r.remove(key, fa)
+			return "", nil, false
+		}
+		if r.total+len(payload) > r.maxBytes {
+			r.expire(now)
+			for r.total+len(payload) > r.maxBytes && r.evictOldest(key) {
+			}
+			if r.total+len(payload) > r.maxBytes {
+				// Even alone this packet exceeds the budget: drop it.
+				r.remove(key, fa)
+				return "", nil, false
+			}
+		}
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		fa.parts[fragID] = cp
+		fa.got++
+		fa.bytes += len(cp)
+		r.total += len(cp)
+	}
+	if addr != "" {
+		fa.addr = addr
+	}
+	if fa.got < fa.count {
+		return "", nil, false
+	}
+	merged := make([]byte, 0, fa.bytes)
+	for _, p := range fa.parts {
+		merged = append(merged, p...)
+	}
+	r.remove(key, fa)
+	return fa.addr, merged, true
 }
 
 func (h *hy2ConnState) serveDatagrams() {
@@ -477,7 +607,7 @@ func (h *hy2ConnState) serveDatagrams() {
 
 	var mu sync.Mutex
 	sessions := make(map[hy2UDPKey]*hy2UDPSess)
-	frags := make(map[uint64]*hy2FragAssembly)
+	frags := newHy2FragReassembler()
 	var outPktID atomic.Uint32
 
 	defer func() {
@@ -514,58 +644,14 @@ func (h *hy2ConnState) serveDatagrams() {
 			if fragID >= fragCnt || fragCnt > 255 {
 				continue
 			}
-			fragKey := uint64(sessID)<<32 | uint64(pktID)
 			mu.Lock()
-			fa, ok := frags[fragKey]
-			if !ok || fa.count != fragCnt || time.Since(fa.created) > 5*time.Second {
-				if !ok && len(frags) >= 128 {
-					now := time.Now()
-					for k, old := range frags {
-						if now.Sub(old.created) > 5*time.Second {
-							delete(frags, k)
-						}
-					}
-					if len(frags) >= 128 {
-						for k := range frags {
-							delete(frags, k)
-							break
-						}
-					}
-				}
-				fa = &hy2FragAssembly{
-					pktID:   pktID,
-					count:   fragCnt,
-					addr:    addrStr,
-					parts:   make([][]byte, fragCnt),
-					created: time.Now(),
-				}
-				frags[fragKey] = fa
-			}
-			if fa.parts[fragID] == nil {
-				cp := make([]byte, len(payload))
-				copy(cp, payload)
-				fa.parts[fragID] = cp
-				fa.got++
-			}
-			if addrStr != "" {
-				fa.addr = addrStr
-			}
-			if fa.got < fa.count {
-				mu.Unlock()
+			mergedAddr, merged, done := frags.add(sessID, pktID, fragID, fragCnt, addrStr, payload)
+			mu.Unlock()
+			if !done {
 				continue
 			}
-			var totalLen int
-			for _, p := range fa.parts {
-				totalLen += len(p)
-			}
-			merged := make([]byte, 0, totalLen)
-			for _, p := range fa.parts {
-				merged = append(merged, p...)
-			}
-			addrStr = fa.addr
+			addrStr = mergedAddr
 			payload = merged
-			delete(frags, fragKey)
-			mu.Unlock()
 		}
 
 		host, portStr, err := net.SplitHostPort(addrStr)
