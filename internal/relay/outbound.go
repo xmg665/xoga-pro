@@ -1957,7 +1957,7 @@ func dialSOCKS5UDPAssociate(ctx context.Context, out acl.OutboundNode, resolver 
 		bindNet = "udp6"
 		localBind = "[::]:0"
 	}
-	if peerIP := ExtractClientIP(c.RemoteAddr()); peerIP.IsValid() && peerIP.IsLoopback() {
+	if bndIP.IsLoopback() {
 		if bndIP.To4() != nil {
 			localBind = "127.0.0.1:0"
 		} else {
