@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xmg665/xoga/internal/config"
@@ -157,4 +159,186 @@ func TestR2ReadRESPLineBulkStringBounds(t *testing.T) {
 	if _, err := lim.CheckAndTouch(1, "1.2.3.4", 2, 60); err == nil {
 		t.Fatal("expected error from rogue oversized Redis bulk string")
 	}
+}
+
+type trackingCloser struct {
+	closed atomic.Bool
+}
+
+func (c *trackingCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestR3AtomicQuotaReenableAndSubStreamQuotaEnforcement(t *testing.T) {
+	t.Run("AcquireSubStreamChecksExhaustedQuota", func(t *testing.T) {
+		u := NewUserEntry(101, "secret-101", 0, 0, 4, false)
+		u.SetRemainingQuota(512)
+
+		if err := u.AcquireSubStream(); err != nil {
+			t.Fatalf("expected substream with remaining quota to succeed, got %v", err)
+		}
+		u.ReleaseSubStream()
+
+		// Simulate transient race window where quotaRem <= 0 before disabled flag is stored.
+		u.quotaRem.Store(0)
+		if u.IsDisabled() {
+			t.Fatal("expected disabled=false for race-window simulation")
+		}
+		if err := u.AcquireSubStream(); err != ErrUserDisabled {
+			t.Fatalf("expected AcquireSubStream to reject quotaRem==0 with ErrUserDisabled, got %v", err)
+		}
+		if got := u.activeTCP.Load(); got != 0 {
+			t.Fatalf("rejected AcquireSubStream leaked activeTCP=%d", got)
+		}
+
+		// Also verify negative quotaRem and full AddDownload exhaustion.
+		u.SetRemainingQuota(256)
+		u.AddDownload(300)
+		if err := u.AcquireSubStream(); err != ErrUserDisabled {
+			t.Fatalf("expected ErrUserDisabled after quota exhaustion, got %v", err)
+		}
+	})
+
+	t.Run("ReenableRefusesOverQuotaUser", func(t *testing.T) {
+		u := NewUserEntry(102, "secret-102", 0, 0, 0, false)
+		u.SetRemainingQuota(1024)
+		u.AddUpload(1024)
+		if !u.IsDisabled() {
+			t.Fatal("expected user to be disabled after exhausting 1024B quota")
+		}
+		genBefore := u.quotaGen.Load()
+
+		// Reenable() must refuse while hasQuota && quotaRem <= 0.
+		u.Reenable()
+		if !u.IsDisabled() {
+			t.Fatal("Reenable() falsely re-enabled user with quotaRem == 0")
+		}
+		if got := u.quotaGen.Load(); got != genBefore {
+			t.Fatalf("refused Reenable() bumped quotaGen from %d to %d", genBefore, got)
+		}
+
+		u.AddDownload(128) // quotaRem < 0
+		u.Reenable()
+		if !u.IsDisabled() {
+			t.Fatal("Reenable() falsely re-enabled user with quotaRem < 0")
+		}
+
+		// Once quota is replenished (> 0) or switched to unlimited (< 0), re-enable succeeds with single gen bump.
+		u.setRemainingQuotaAndReenable(4096)
+		if u.IsDisabled() {
+			t.Fatal("expected user to be re-enabled after positive quota replenishment")
+		}
+		if got := u.quotaGen.Load(); got != genBefore+1 {
+			t.Fatalf("expected single quotaGen increment (+1), got %d -> %d", genBefore, got)
+		}
+
+		u.DisableAndKick()
+		genBeforeUnlimited := u.quotaGen.Load()
+		u.setRemainingQuotaAndReenable(-1)
+		if u.IsDisabled() || u.hasQuota.Load() {
+			t.Fatalf("expected unlimited user to be enabled with hasQuota=false (disabled=%v hasQuota=%v)", u.IsDisabled(), u.hasQuota.Load())
+		}
+		if got := u.quotaGen.Load(); got != genBeforeUnlimited+1 {
+			t.Fatalf("expected single quotaGen increment (+1) for unlimited transition, got %d -> %d", genBeforeUnlimited, got)
+		}
+	})
+
+	t.Run("ConcurrentReconcileUsersAndTrafficDrainRace", func(t *testing.T) {
+		tr := NewTracker(config.Default())
+		const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+		entries, _, _, _ := tr.ReconcileUsers([]SyncUserSpec{
+			{ID: 1, UUIDOrPass: uuid, RemainBytes: 1000},
+		})
+		u := entries[0]
+
+		for iter := 0; iter < 1000; iter++ {
+			// Reset harvested traffic so panel RemainBytes controls fresh budget each round.
+			_ = tr.HarvestTraffic(0)
+			tr.ReconcileUsers([]SyncUserSpec{
+				{ID: 1, UUIDOrPass: uuid, RemainBytes: 2000},
+			})
+
+			cl := &trackingCloser{}
+			cid, err := u.AcquireSession(netip.MustParseAddr("1.2.3.4"), 60, nil, cl)
+			if err != nil {
+				t.Fatalf("iter %d: AcquireSession failed on fresh quota: %v", iter, err)
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				// Reconcile grants 4000 total bytes while traffic workers drain >= 4000 bytes!
+				tr.ReconcileUsers([]SyncUserSpec{
+					{ID: 1, UUIDOrPass: uuid, RemainBytes: 4000},
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					u.AddUpload(100)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					u.AddDownload(100)
+				}
+			}()
+			wg.Wait()
+
+			// Total accrued traffic is 5000 bytes against panel RemainBytes 4000 -> quotaRem MUST equal -1000 and user MUST be disabled & kicked!
+			if !u.hasQuota.Load() || u.quotaRem.Load() != -1000 {
+				t.Fatalf("iter %d: expected exact quotaRem == -1000 after draining 5000B against 4000B cap, got hasQuota=%v quotaRem=%d",
+					iter, u.hasQuota.Load(), u.quotaRem.Load())
+			}
+			if !u.IsDisabled() {
+				t.Fatalf("iter %d: race left exhausted user (quotaRem=%d) enabled!", iter, u.quotaRem.Load())
+			}
+			if !cl.closed.Load() {
+				t.Fatalf("iter %d: race cancelled disableOnQuotaExhausted kick; active session remained open!", iter)
+			}
+			if err := u.AcquireSubStream(); err != ErrUserDisabled {
+				t.Fatalf("iter %d: expected AcquireSubStream to return ErrUserDisabled, got %v", iter, err)
+			}
+			u.ReleaseSession(cid)
+		}
+	})
+
+	t.Run("HarvestAndRollbackPreserveExactAnchoredQuota", func(t *testing.T) {
+		tr := NewTracker(config.Default())
+		const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+		entries, _, _, _ := tr.ReconcileUsers([]SyncUserSpec{
+			{ID: 7, UUIDOrPass: uuid, RemainBytes: 10_000},
+		})
+		u := entries[0]
+
+		u.AddUpload(3_000)
+		u.AddDownload(1_000)
+		if got := u.quotaRem.Load(); got != 6_000 {
+			t.Fatalf("expected quotaRem=6000, got %d", got)
+		}
+
+		// Harvest 4,000B, then simulate failed PushTraffic -> RollbackTraffic restores unpushed bytes.
+		batch := tr.HarvestTraffic(0)
+		tr.RollbackTraffic(batch)
+
+		// Panel pull runs while push failed (panel still reports 10,000B) -> remaining must stay 6,000B!
+		tr.ReconcileUsers([]SyncUserSpec{
+			{ID: 7, UUIDOrPass: uuid, RemainBytes: 10_000},
+		})
+		if got := u.quotaRem.Load(); got != 6_000 || u.IsDisabled() {
+			t.Fatalf("after RollbackTraffic + ReconcileUsers: got quotaRem=%d disabled=%v, want 6000/false", got, u.IsDisabled())
+		}
+
+		// Now harvest & succeed pushing 4,000B -> panel updates RemainBytes to 6,000B -> remaining stays 6,000B!
+		_ = tr.HarvestTraffic(0)
+		tr.ReconcileUsers([]SyncUserSpec{
+			{ID: 7, UUIDOrPass: uuid, RemainBytes: 6_000},
+		})
+		if got := u.quotaRem.Load(); got != 6_000 || u.IsDisabled() {
+			t.Fatalf("after successful push + ReconcileUsers: got quotaRem=%d disabled=%v, want 6000/false", got, u.IsDisabled())
+		}
+	})
 }

@@ -36,6 +36,9 @@ const (
 	// maxPushBatchUsers bounds a single PushTraffic request so very large nodes report in several
 	// moderately sized requests instead of one huge (slow, timeout-prone) body.
 	maxPushBatchUsers = 2000
+	// maxSyncIntervalSeconds caps pull/push intervals (24h) before multiplying by time.Duration
+	// so huge panel or config values can never overflow int64 to <= 0 and panic time.NewTicker / Reset.
+	maxSyncIntervalSeconds = 86400
 )
 
 type serverStartError struct {
@@ -205,6 +208,8 @@ func (w *nodeWorker) effectivePullDuration() time.Duration {
 	}
 	if sec < 5 {
 		sec = 60
+	} else if sec > maxSyncIntervalSeconds {
+		sec = maxSyncIntervalSeconds
 	}
 	return time.Duration(sec) * w.unitDuration()
 }
@@ -219,6 +224,8 @@ func (w *nodeWorker) effectivePushDuration() time.Duration {
 	}
 	if sec < 5 {
 		sec = 60
+	} else if sec > maxSyncIntervalSeconds {
+		sec = maxSyncIntervalSeconds
 	}
 	return time.Duration(sec) * w.unitDuration()
 }

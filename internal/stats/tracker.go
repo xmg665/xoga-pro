@@ -59,17 +59,18 @@ type UserEntry struct {
 	// Cache-line padding before hot atomic traffic counters
 	_ [64]byte
 
-	upBytes   atomic.Int64
-	downBytes atomic.Int64
-	winBytes  atomic.Int64 // bytes accumulated during current dynamic limit tick
-	activeTCP atomic.Int32
-	activeMux atomic.Int32
-	activeUDP atomic.Int32
-	asyncWork atomic.Int32  // detached relay/UDP worker goroutines still accounting final bytes
-	disabled  atomic.Bool   // set true immediately when account expires or exceeds traffic quota
-	hasQuota  atomic.Bool   // true when real-time byte quota enforcement is active
-	quotaRem  atomic.Int64  // real-time remaining bytes before instant kick when hasQuota == true
-	quotaGen  atomic.Uint64 // generation counter preventing stale preempted AddUpload/AddDownload from disabling renewed users
+	upBytes        atomic.Int64
+	downBytes      atomic.Int64
+	winBytes       atomic.Int64 // bytes accumulated during current dynamic limit tick
+	activeTCP      atomic.Int32
+	activeMux      atomic.Int32
+	activeUDP      atomic.Int32
+	asyncWork      atomic.Int32  // detached relay/UDP worker goroutines still accounting final bytes
+	disabled       atomic.Bool   // set true immediately when account expires or exceeds traffic quota
+	hasQuota       atomic.Bool   // true when real-time byte quota enforcement is active
+	quotaRem       atomic.Int64  // real-time remaining bytes before instant kick when hasQuota == true
+	quotaGen       atomic.Uint64 // generation counter preventing stale preempted AddUpload/AddDownload from disabling renewed users
+	harvestedBytes atomic.Int64  // net bytes harvested from upBytes/downBytes for race-free quota reconciliation
 
 	_ [64]byte
 
@@ -83,10 +84,12 @@ type UserEntry struct {
 	Limiter        *limiter.Bucket
 
 	// Active connections registry for instant millisecond-level disconnect on expiry / quota exhaustion
-	connsMu     sync.Mutex
-	nextConnID  atomic.Uint64
-	activeConns map[uint64]io.Closer
-	disabledCh  chan struct{} // lazily allocated; closed when user is disabled/kicked
+	connsMu       sync.Mutex
+	nextConnID    atomic.Uint64
+	activeConns   map[uint64]io.Closer
+	disabledCh    chan struct{} // lazily allocated; closed when user is disabled/kicked
+	quotaAnchored bool          // protected by connsMu: true when quotaRem tracks quotaCeil
+	quotaCeil     int64         // protected by connsMu: harvestedBytes + panel RemainBytes
 
 	// Per-user active client IPs (lazily allocated only when user connects -> saves ~28 MiB across multi-node idle users)
 	ipMu        sync.RWMutex
@@ -179,6 +182,7 @@ func (u *UserEntry) RefreshDualKeys(uuid, passwd string) {
 
 func (u *UserEntry) SetRemainingQuota(remainBytes int64) {
 	u.connsMu.Lock()
+	u.quotaAnchored = false
 	u.quotaGen.Add(1)
 	if remainBytes < 0 {
 		u.hasQuota.Store(false)
@@ -192,6 +196,87 @@ func (u *UserEntry) SetRemainingQuota(remainBytes int64) {
 	if remainBytes == 0 {
 		u.DisableAndKick()
 	}
+}
+
+func (u *UserEntry) setRemainingQuotaAndReenable(remainBytes int64) {
+	if u == nil {
+		return
+	}
+	if remainBytes == 0 {
+		u.SetRemainingQuota(0)
+		return
+	}
+	u.connsMu.Lock()
+	u.quotaAnchored = false
+	u.quotaGen.Add(1)
+	if remainBytes < 0 {
+		u.hasQuota.Store(false)
+		u.quotaRem.Store(0)
+		u.disabled.Store(false)
+		u.connsMu.Unlock()
+		return
+	}
+	u.quotaRem.Store(remainBytes)
+	u.hasQuota.Store(true)
+	if u.quotaRem.Load() > 0 {
+		u.disabled.Store(false)
+	}
+	u.connsMu.Unlock()
+}
+
+// reconcileQuota atomically updates remaining byte quota and disabled status under a single connsMu
+// critical section and single quotaGen increment. When already anchored, it applies an atomic delta
+// (quotaRem.Add) rather than overwriting quotaRem, so concurrent AddUpload/AddDownload decrements
+// are never clobbered. Caller (ReconcileUsers) must hold t.mu.Lock().
+func (u *UserEntry) reconcileQuota(panelRemainBytes int64) {
+	if u == nil {
+		return
+	}
+	if panelRemainBytes <= 0 {
+		u.setRemainingQuotaAndReenable(-1)
+		return
+	}
+	u.connsMu.Lock()
+	newCeil := u.harvestedBytes.Load() + panelRemainBytes
+	var rem int64
+	if u.hasQuota.Load() && u.quotaAnchored {
+		diff := newCeil - u.quotaCeil
+		u.quotaCeil = newCeil
+		u.quotaGen.Add(1)
+		if diff != 0 {
+			rem = u.quotaRem.Add(diff)
+		} else {
+			rem = u.quotaRem.Load()
+		}
+	} else {
+		unpushed := u.upBytes.Load() + u.downBytes.Load()
+		rem = panelRemainBytes - unpushed
+		u.quotaCeil = newCeil
+		u.quotaAnchored = true
+		u.quotaGen.Add(1)
+		u.quotaRem.Store(rem)
+		u.hasQuota.Store(true)
+	}
+	if rem <= 0 {
+		u.disabled.Store(true)
+		if u.disabledCh != nil {
+			close(u.disabledCh)
+			u.disabledCh = nil
+		}
+		conns := u.activeConns
+		u.activeConns = nil
+		u.connsMu.Unlock()
+		for _, c := range conns {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+		return
+	}
+	if u.quotaRem.Load() > 0 {
+		u.disabled.Store(false)
+	}
+	u.connsMu.Unlock()
 }
 
 func (u *UserEntry) IsDisabled() bool {
@@ -293,6 +378,10 @@ func (u *UserEntry) ReleaseAsyncWork() {
 func (u *UserEntry) Reenable() {
 	if u != nil {
 		u.connsMu.Lock()
+		if u.hasQuota.Load() && u.quotaRem.Load() <= 0 {
+			u.connsMu.Unlock()
+			return
+		}
 		u.quotaGen.Add(1)
 		u.disabled.Store(false)
 		u.connsMu.Unlock()
@@ -322,9 +411,8 @@ func (u *UserEntry) AddUpload(n int64) {
 		u.upBytes.Add(n)
 		u.winBytes.Add(n)
 		if u.hasQuota.Load() {
-			gen := u.quotaGen.Load()
 			if u.quotaRem.Add(-n) <= 0 && u.hasQuota.Load() {
-				u.disableOnQuotaExhausted(gen)
+				u.disableOnQuotaExhausted(u.quotaGen.Load())
 			}
 		}
 	}
@@ -335,9 +423,8 @@ func (u *UserEntry) AddDownload(n int64) {
 		u.downBytes.Add(n)
 		u.winBytes.Add(n)
 		if u.hasQuota.Load() {
-			gen := u.quotaGen.Load()
 			if u.quotaRem.Add(-n) <= 0 && u.hasQuota.Load() {
-				u.disableOnQuotaExhausted(gen)
+				u.disableOnQuotaExhausted(u.quotaGen.Load())
 			}
 		}
 	}
@@ -506,7 +593,7 @@ func (u *UserEntry) ReleaseUDPSession(connID uint64) {
 }
 
 func (u *UserEntry) AcquireSubStream() error {
-	if u == nil || u.disabled.Load() {
+	if u == nil || u.disabled.Load() || (u.hasQuota.Load() && u.quotaRem.Load() <= 0) {
 		return ErrUserDisabled
 	}
 	maxTCP := u.tcpLimit.Load()
@@ -807,12 +894,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 					u.downBytes.Add(prevDown)
 				}
 				if sp.RemainBytes > 0 {
-					rem := sp.RemainBytes - (prevUp + prevDown)
-					if rem <= 0 {
-						u.SetRemainingQuota(0)
-					} else {
-						u.SetRemainingQuota(rem)
-					}
+					u.reconcileQuota(sp.RemainBytes)
 				}
 				t.users[sp.ID] = u
 				t.retireEntry(sp.ID, existing)
@@ -823,20 +905,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 
 			wasDisabled := existing.IsDisabled()
 			existing.UpdateLimits(effSpeed, effDev, t.cfg.UserTCPLimit, dyWhite)
-			if sp.RemainBytes > 0 {
-				// Subtract local unpushed bytes so a pull running before PushTraffic never re-enables an over-quota user!
-				unpushed := existing.upBytes.Load() + existing.downBytes.Load()
-				rem := sp.RemainBytes - unpushed
-				if rem <= 0 {
-					existing.SetRemainingQuota(0)
-				} else {
-					existing.SetRemainingQuota(rem)
-					existing.Reenable()
-				}
-			} else {
-				existing.SetRemainingQuota(-1)
-				existing.Reenable()
-			}
+			existing.reconcileQuota(sp.RemainBytes)
 			if wasDisabled != existing.IsDisabled() {
 				updated++
 			}
@@ -847,7 +916,7 @@ func (t *Tracker) ReconcileUsers(specs []SyncUserSpec) (entries []*UserEntry, ad
 				u.RefreshDualKeys(wantUUID, wantPass)
 			}
 			if sp.RemainBytes > 0 {
-				u.SetRemainingQuota(sp.RemainBytes)
+				u.reconcileQuota(sp.RemainBytes)
 			}
 			t.users[sp.ID] = u
 			entries = append(entries, u)
@@ -945,6 +1014,7 @@ func (t *Tracker) HarvestTraffic(minBytes int64) []TrafficDelta {
 			}
 			continue
 		}
+		u.harvestedBytes.Add(up + down)
 		batch = append(batch, TrafficDelta{
 			UserID:   id,
 			Upload:   up,
@@ -984,6 +1054,7 @@ func (t *Tracker) RollbackTraffic(batch []TrafficDelta) {
 		if u, ok := t.users[item.UserID]; ok {
 			u.upBytes.Add(item.Upload)
 			u.downBytes.Add(item.Download)
+			u.harvestedBytes.Add(-(item.Upload + item.Download))
 		} else {
 			unmatched = append(unmatched, item)
 		}

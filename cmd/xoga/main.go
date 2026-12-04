@@ -38,7 +38,7 @@ func main() {
 		os.Exit(runDaemon(runArgs))
 	}
 	if len(args) == 0 && isEnvDaemonMode() {
-		if isTruthyEnv("IS_DOCKER") && os.Getpid() != 1 && !isTruthyEnv("XOGA_DAEMON") {
+		if !isTruthyEnv("XOGA_DAEMON") && shouldOpenDockerExecMenu(isTruthyEnv("IS_DOCKER"), os.Getpid(), os.Stdin, os.Stdout) {
 			cli.RunInteractiveMenu()
 			os.Exit(0)
 		}
@@ -60,6 +60,24 @@ func isTruthyEnv(key string) bool {
 
 func isEnvDaemonMode() bool {
 	return isTruthyEnv("IS_DOCKER") || isTruthyEnv("XOGA_DAEMON")
+}
+
+func isInteractiveCharDevice(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if nullFi, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, nullFi) {
+		return false
+	}
+	return true
+}
+
+func shouldOpenDockerExecMenu(isDocker bool, pid int, stdin, stdout *os.File) bool {
+	return isDocker && pid != 1 && isInteractiveCharDevice(stdin) && isInteractiveCharDevice(stdout)
 }
 
 func seedDockerDefaultRules(targetDir, sogaDir, defaultsDir string) {
@@ -93,7 +111,7 @@ func runDaemon(args []string) int {
 		return 2
 	}
 
-	if isTruthyEnv("IS_DOCKER") && os.Getpid() == 1 && *confPath == config.DefaultConfigPath {
+	if isTruthyEnv("IS_DOCKER") && *confPath == config.DefaultConfigPath {
 		seedDockerDefaultRules(config.DefaultConfigDir, "/etc/soga", "/usr/local/xoga/defaults")
 	}
 
