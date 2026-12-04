@@ -3,6 +3,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"net"
 	"strings"
@@ -15,6 +16,7 @@ import (
 )
 
 func tryCopyFromRawTCP(
+	_ context.Context,
 	_ net.Conn,
 	_ *net.TCPConn,
 	_ int,
@@ -25,8 +27,9 @@ func tryCopyFromRawTCP(
 	_ *atomic.Bool,
 	_ *atomic.Bool,
 	_ *atomic.Int64,
-) bool {
-	return false
+	_ *atomic.Bool,
+) (bool, error) {
+	return false, nil
 }
 
 func ReadPacketZeroIdle(pc net.PacketConn) (int, net.Addr, []byte, *[]byte, error) {
