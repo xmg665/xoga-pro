@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -39,6 +40,82 @@ type UniProxyClient struct {
 	nextUserExpiry    int64 // earliest upcoming ExpiredAt Unix timestamp among active users
 	lastBodyLen       atomic.Int64
 	effectiveNodeType string // dynamically negotiated UniProxy `node_type` (`vmess`<->`v2ray`, `hysteria2`<->`hysteria`)
+
+	// server_type=auto discovery backoff: after a failed/ambiguous probe round, further probe rounds are
+	// suppressed until autoProbeNotBefore so a failing panel is not sprayed with 8 extra requests per poll.
+	autoProbeNotBefore time.Time
+	autoProbeBackoff   time.Duration
+	autoProbeErr       error
+}
+
+const (
+	autoProbeMinBackoff = time.Minute
+	autoProbeMaxBackoff = 10 * time.Minute
+)
+
+// ErrDeliveryUnknown marks a push whose request was fully written to the panel but whose outcome is
+// unknown (timeout / connection loss before a complete response). The panel may already have applied
+// it, so callers must NOT blindly retry traffic reports carrying this error (double billing).
+var ErrDeliveryUnknown = errors.New("panel request sent but outcome unknown")
+
+// ErrNotDelivered marks a push that provably never reached the panel (dial/DNS/TLS/write failure),
+// so it is always safe to retry.
+var ErrNotDelivered = errors.New("panel request not delivered")
+
+// postRedirectSafeClient returns a shallow copy of base that refuses redirects which would change the
+// request method (Go rewrites POST into a body-less GET on 301/302/303), so a moved push endpoint fails
+// loudly instead of silently "succeeding" with the traffic report dropped.
+func postRedirectSafeClient(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	cp := *base
+	prev := base.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && req.Method != via[0].Method {
+			return http.ErrUseLastResponse
+		}
+		if prev != nil {
+			return prev(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &cp
+}
+
+// doTrackedPost performs a non-GET panel request and classifies transport failures as either
+// ErrNotDelivered (request never fully written) or ErrDeliveryUnknown (written, outcome unknown).
+func doTrackedPost(cli *http.Client, req *http.Request) (*http.Response, error) {
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := postRedirectSafeClient(cli).Do(req)
+	if err != nil {
+		if wrote.Load() {
+			return nil, fmt.Errorf("%w: %w", ErrDeliveryUnknown, redactErr(err))
+		}
+		return nil, fmt.Errorf("%w: %w", ErrNotDelivered, redactErr(err))
+	}
+	return resp, nil
+}
+
+// readPostAck reads a bounded panel acknowledgement body. A 2xx status whose body cannot be fully read
+// means the panel accepted the request, so the failure is reported as ErrDeliveryUnknown.
+func readPostAck(resp *http.Response) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return body, fmt.Errorf("%w: POST %d reading response: %w", ErrDeliveryUnknown, resp.StatusCode, redactErr(err))
+	}
+	return body, nil
 }
 
 func NewUniProxyClient(cfg *config.Config, httpCli *http.Client) *UniProxyClient {
@@ -203,16 +280,15 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 
 	body, newETag, status, err := c.doGet(ctx, c.endpointWithType("config", curNT), etag)
 	if err != nil && (curNT == "" || curNT == "auto") && (status == 400 || status == 404 || status == 422 || status == 500) {
-		// Auto-discover node_type from V2Board / NewV2Board / Xboard when `server_type=auto`
-		for _, cand := range autoUniProxyProbeTypes {
-			if altBody, altETag, altStatus, altErr := c.doGet(ctx, c.endpointWithType("config", cand), ""); altErr == nil {
-				c.mu.Lock()
-				c.effectiveNodeType = cand
-				c.mu.Unlock()
-				curNT = cand
-				body, newETag, status, err = altBody, altETag, altStatus, nil
-				break
-			}
+		// Auto-discover node_type from V2Board / NewV2Board / Xboard when `server_type=auto`.
+		// (V2Board answers HTTP 500 when node_type is missing, so 500 must still trigger discovery;
+		// failed rounds are backed off instead to avoid spraying a broken panel every poll.)
+		cand, altBody, altETag, perr := c.autoDiscoverNodeType(ctx)
+		if perr == nil {
+			curNT = cand
+			body, newETag, status, err = altBody, altETag, http.StatusOK, nil
+		} else {
+			err = perr
 		}
 	} else if err != nil && (status == 400 || status == 404 || status == 422 || status == 500) {
 		// Bidirectional negotiation (`vmess`<->`v2ray`, `hysteria2`<->`hysteria`): only latch if fallback returns 200 OK!
@@ -297,7 +373,9 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	if spec.Flow == "" && c.cfg.VLESSFlow != "" {
 		spec.Flow = c.cfg.VLESSFlow
 	}
-	if c.cfg.IsRealityConfigured() && spec.TLSMode != 2 {
+	// Local REALITY settings only describe VLESS inbounds; never force them onto trojan/hy2/ss/anytls
+	// nodes served by the same multi-node process.
+	if proto == "vless" && c.cfg.IsRealityConfigured() && spec.TLSMode != 2 {
 		spec.TLSMode = 2
 	}
 	if spec.ListenIP == "" {
@@ -419,6 +497,83 @@ func (c *UniProxyClient) FetchNodeConfig(ctx context.Context) (*NodeSpec, error)
 	sum := sha256.Sum256(body)
 	spec.ConfigChecksum = hex.EncodeToString(sum[:16])
 	return spec, nil
+}
+
+// autoDiscoverNodeType probes every candidate node_type for server_type=auto. It only latches when all
+// successful probes agree on one protocol (aliases such as vmess/v2ray count as one); an ambiguous
+// node_id (e.g. the same id existing as both vless and trojan) is rejected instead of guessing.
+func (c *UniProxyClient) autoDiscoverNodeType(ctx context.Context) (string, []byte, string, error) {
+	now := time.Now()
+	c.mu.Lock()
+	if now.Before(c.autoProbeNotBefore) {
+		perr := c.autoProbeErr
+		c.mu.Unlock()
+		return "", nil, "", fmt.Errorf("server_type=auto discovery backing off: %w", perr)
+	}
+	c.mu.Unlock()
+
+	type hit struct {
+		nt   string
+		body []byte
+		etag string
+	}
+	var hits []hit
+	var protos []string
+	for _, cand := range autoUniProxyProbeTypes {
+		if ctx.Err() != nil {
+			return "", nil, "", ctx.Err()
+		}
+		b, et, _, e := c.doGet(ctx, c.endpointWithType("config", cand), "")
+		if e != nil {
+			continue
+		}
+		hits = append(hits, hit{nt: cand, body: b, etag: et})
+		if p := normalizePanelProtoName(cand); !containsString(protos, p) {
+			protos = append(protos, p)
+		}
+	}
+	if ctx.Err() != nil {
+		return "", nil, "", ctx.Err()
+	}
+
+	if len(protos) == 1 {
+		c.mu.Lock()
+		c.effectiveNodeType = hits[0].nt
+		c.autoProbeNotBefore = time.Time{}
+		c.autoProbeBackoff = 0
+		c.autoProbeErr = nil
+		c.mu.Unlock()
+		return hits[0].nt, hits[0].body, hits[0].etag, nil
+	}
+
+	var perr error
+	if len(hits) == 0 {
+		perr = fmt.Errorf("server_type=auto: no node_type matched node_id=%d", c.cfg.NodeID)
+	} else {
+		perr = fmt.Errorf("server_type=auto is ambiguous: node_id=%d exists as %s; set server_type explicitly", c.cfg.NodeID, strings.Join(protos, ", "))
+	}
+	c.mu.Lock()
+	backoff := c.autoProbeBackoff * 2
+	if backoff < autoProbeMinBackoff {
+		backoff = autoProbeMinBackoff
+	}
+	if backoff > autoProbeMaxBackoff {
+		backoff = autoProbeMaxBackoff
+	}
+	c.autoProbeBackoff = backoff
+	c.autoProbeNotBefore = now.Add(backoff)
+	c.autoProbeErr = perr
+	c.mu.Unlock()
+	return "", nil, "", perr
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 type flexFloat64 struct {
@@ -550,17 +705,20 @@ func applyConfigProtocolOverrides(cfg *config.Config, spec *NodeSpec) {
 	if cfg.VLESSFlow != "" && spec.Flow == "" {
 		spec.Flow = cfg.VLESSFlow
 	}
-	if cfg.RealityDest != "" {
-		spec.RealityDest = cfg.RealityDest
-	}
-	if cfg.RealityPrivateKey != "" {
-		spec.RealityPrivateKey = cfg.RealityPrivateKey
-	}
-	if len(cfg.RealityShortIDs) > 0 {
-		spec.RealityShortIDs = append([]string(nil), cfg.RealityShortIDs...)
-	}
-	if len(cfg.RealityServerNames) > 0 {
-		spec.RealityServerNames = append([]string(nil), cfg.RealityServerNames...)
+	// REALITY overrides apply to VLESS nodes only (multi-node instances may mix protocols).
+	if spec.Protocol == "vless" {
+		if cfg.RealityDest != "" {
+			spec.RealityDest = cfg.RealityDest
+		}
+		if cfg.RealityPrivateKey != "" {
+			spec.RealityPrivateKey = cfg.RealityPrivateKey
+		}
+		if len(cfg.RealityShortIDs) > 0 {
+			spec.RealityShortIDs = append([]string(nil), cfg.RealityShortIDs...)
+		}
+		if len(cfg.RealityServerNames) > 0 {
+			spec.RealityServerNames = append([]string(nil), cfg.RealityServerNames...)
+		}
 	}
 	if cfg.Hy2Obfs != "" {
 		spec.Hy2Obfs = normalizeHy2Obfs(cfg.Hy2Obfs)
@@ -818,12 +976,15 @@ func (c *UniProxyClient) doPostJSON(ctx context.Context, fullURL string, v any, 
 	req.Header.Set("User-Agent", "xoga/1.0")
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.http.Do(req)
+	resp, err := doTrackedPost(c.http, req)
 	if err != nil {
-		return redactErr(err)
+		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := readPostAck(resp)
+	if err != nil {
+		return err
+	}
 
 	if ignore404 && resp.StatusCode == http.StatusNotFound {
 		return nil
