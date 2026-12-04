@@ -150,12 +150,36 @@ func isCloudflareAddr(ip netip.Addr) bool {
 	return false
 }
 
+// privateProxyCIDRs is the expansion of the "private" trusted_proxy_cidrs shorthand
+// (RFC1918, RFC4193 ULA, and IPv4/IPv6 link-local).
+var privateProxyCIDRs = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+}
+
+// isLocalProxyAddr reports whether ip is loopback, private, or link-local. It is only used to
+// refine header selection for peers that are ALREADY trusted (see isTrustedProxyAddr).
 func isLocalProxyAddr(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// hasPublicTrustedCIDR reports whether trustedCIDRs contains any non-local (public) range,
+// i.e. whether the operator configured an explicit public relay/CDN allowlist.
+func hasPublicTrustedCIDR(trustedCIDRs []netip.Prefix) bool {
+	for _, pfx := range trustedCIDRs {
+		if !isLocalProxyAddr(pfx.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripMatchedBrackets(s string) string {
@@ -196,8 +220,9 @@ func asciiEqualFold(a, b string) bool {
 }
 
 // ParseTrustedProxyCIDRs parses a list of IP addresses, CIDR ranges (e.g. "203.0.113.10" or
-// "172.64.0.0/13"), or the "cloudflare" shorthand into canonical netip.Prefix entries,
-// returning any invalid tokens separately.
+// "172.64.0.0/13"), the "cloudflare" shorthand, or the "private" shorthand (RFC1918, ULA and
+// link-local ranges, for reverse proxies on Docker bridges / internal networks) into canonical
+// netip.Prefix entries, returning any invalid tokens separately.
 func ParseTrustedProxyCIDRs(entries []string) ([]netip.Prefix, []string) {
 	if len(entries) == 0 {
 		return nil, nil
@@ -212,6 +237,10 @@ func ParseTrustedProxyCIDRs(entries []string) ([]netip.Prefix, []string) {
 		if strings.EqualFold(s, "cloudflare") {
 			prefixes = append(prefixes, cloudflareIPv4CIDRs...)
 			prefixes = append(prefixes, cloudflareIPv6CIDRs...)
+			continue
+		}
+		if strings.EqualFold(s, "private") {
+			prefixes = append(prefixes, privateProxyCIDRs...)
 			continue
 		}
 		if strings.Contains(s, "/") {
@@ -244,12 +273,16 @@ func ParseTrustedProxyCIDRs(entries []string) ([]netip.Prefix, []string) {
 	return prefixes, invalid
 }
 
+// isTrustedProxyAddr reports whether ip is an implicitly trusted same-host proxy (loopback
+// only) or falls inside trustedCIDRs. Private/link-local peers are NOT trusted implicitly:
+// behind Docker userland-proxy, SNAT, or a cloud L4 load balancer every client appears to
+// come from a private address and could otherwise spoof forwarded client-IP headers.
 func isTrustedProxyAddr(ip netip.Addr, trustedCIDRs []netip.Prefix) bool {
 	if !ip.IsValid() {
 		return false
 	}
 	ip = ip.Unmap()
-	if isLocalProxyAddr(ip) {
+	if ip.IsLoopback() {
 		return true
 	}
 	for _, pfx := range trustedCIDRs {
@@ -278,10 +311,10 @@ func extractPeerNetIP(addr net.Addr) netip.Addr {
 	return netip.Addr{}
 }
 
-// isTrustedProxyPeer reports whether the immediate TCP peer is loopback, private/link-local
-// (e.g. local Nginx/HAProxy/Caddy/cloudflared), or inside one of trustedCIDRs (e.g. public
-// L7 HTTP relays / Cloudflare CDN ranges), preventing untrusted public clients from spoofing
-// X-Forwarded-For / CF-Connecting-IP / X-Real-IP headers.
+// isTrustedProxyPeer reports whether the immediate TCP peer is loopback (e.g. same-host
+// Nginx/HAProxy/Caddy/cloudflared) or inside one of trustedCIDRs (e.g. public L7 HTTP relays,
+// Cloudflare CDN ranges, or "private" for internal reverse proxies), preventing untrusted
+// clients from spoofing X-Forwarded-For / CF-Connecting-IP / X-Real-IP headers.
 func isTrustedProxyPeer(addr net.Addr, trustedCIDRs []netip.Prefix) bool {
 	return isTrustedProxyAddr(extractPeerNetIP(addr), trustedCIDRs)
 }
@@ -394,10 +427,10 @@ func selectForwardedClientIP(cfIP, xRealIP string, xffTokens []string, peerAddr 
 
 	if len(xffTokens) > 0 {
 		// Recognize Cloudflare edge hops inside X-Forwarded-For when trust_forwarded_ip=true
-		// or when behind a zero-config local/private reverse proxy (no explicit trusted_proxy_cidrs
+		// or when behind a trusted local/private reverse proxy (no explicit public trusted_proxy_cidrs
 		// allowlist) that also forwarded a valid CF-Connecting-IP, preserving out-of-the-box
 		// Cloudflare -> local Nginx/Caddy/HAProxy -> xoga without weakening anti-spoofing.
-		trustCFHop := trustAllForwarded || (isLocalProxyAddr(peerIP) && len(trustedCIDRs) == 0 && parseForwardedClientIP(cfIP) != nil)
+		trustCFHop := trustAllForwarded || (isLocalProxyAddr(peerIP) && !hasPublicTrustedCIDR(trustedCIDRs) && parseForwardedClientIP(cfIP) != nil)
 		ip, sawTrustedCF, foundUntrusted := selectXFFClientIP(xffTokens, peerIP, trustedCIDRs, trustCFHop)
 		if !foundUntrusted && sawTrustedCF {
 			if cf := parseForwardedClientIP(cfIP); cf != nil {
@@ -428,7 +461,8 @@ func AcceptWebSocket(c net.Conn, expectedPath string, trustForwarded ...bool) (n
 
 // AcceptWebSocketWithTrustedProxies performs the RFC 6455 WebSocket upgrade and trusts
 // forwarded client-IP headers when trustAllForwarded is true or when the immediate peer
-// is loopback/private/link-local or matches trustedCIDRs. Optional headerMode overrides
+// is loopback or matches trustedCIDRs (private ranges require the "private" shorthand or
+// explicit CIDRs). Optional headerMode overrides
 // the default anti-spoofing "auto" header selection strategy.
 func AcceptWebSocketWithTrustedProxies(c net.Conn, expectedPath string, trustAllForwarded bool, trustedCIDRs []netip.Prefix, headerMode ...ForwardedIPHeaderMode) (net.Conn, error) {
 	br := wsReaderPool.Get().(*bufio.Reader)

@@ -57,6 +57,10 @@ type Config struct {
 	ListenIP           string
 	ListenPort         int // optional local port override (0 = follow panel server_port)
 
+	// ProxyProtocolTrustedCIDRs restricts which immediate TCP peers may send PROXY protocol
+	// headers (IPs/CIDRs, comma separated). Empty keeps the legacy accept-from-anyone behavior.
+	ProxyProtocolTrustedCIDRs []string
+
 	// Redis global IP limit (RESP wire protocol, zero heavy SDK)
 	RedisIPLimitEnable   bool
 	RedisIPLimitAddr     string
@@ -84,7 +88,7 @@ type Config struct {
 	SubmitInterval      int     // seconds between traffic/alive pushes
 	ForbiddenBitTorrent bool
 	ForbiddenPorts      string // e.g. "25,26,6881-6999" (soga forbidden_ports)
-	BanPrivateIP        bool   // block RFC1918/loopback targets when true
+	BanPrivateIP        bool   // block RFC1918/loopback/link-local/reserved targets (default true; set ban_private_ip=false to allow)
 	VLESS               bool   // soga `vless=true` when `server_type=v2ray`
 	VLESSFlow           string // soga `vless_flow=` (e.g. `xtls-rprx-vision`)
 	V2rayReduceMemory   bool   // soga `v2ray_reduce_memory=true`
@@ -123,6 +127,9 @@ type Config struct {
 	ConnIdleSec    int    // Idle TCP stream timeout in seconds (default 300)
 	UDPIdleSec     int    // Idle UDP session timeout in seconds (default 60)
 	PprofAddr      string // Optional localhost pprof address (e.g. 127.0.0.1:16060)
+	// PprofAllowNonLoopback permits binding pprof_addr to a non-loopback address. pprof exposes
+	// heap dumps (secrets, user UUIDs) and CPU profiling, so it is refused by default.
+	PprofAllowNonLoopback bool
 
 	// Raw key-value preservation for `xoga config` editing
 	RawPath string
@@ -144,6 +151,7 @@ func Default() *Config {
 		CheckInterval:       60,
 		SubmitInterval:      60,
 		ForbiddenBitTorrent: true,
+		BanPrivateIP:        true,
 		DNSStrategy:         "ipv4_first",
 		DomainSniff:         true,
 		LogLevel:            "info",
@@ -345,7 +353,7 @@ func (c *Config) ApplyKV(key, val string) {
 	case "forbidden_ports":
 		c.ForbiddenPorts = strings.TrimSpace(val)
 	case "ban_private_ip":
-		c.BanPrivateIP = parseBool(val, false)
+		c.BanPrivateIP = parseBool(val, true)
 	case "vless":
 		c.VLESS = parseBool(val, false)
 	case "vless_flow":
@@ -439,6 +447,15 @@ func (c *Config) ApplyKV(key, val string) {
 		}
 	case "pprof_addr":
 		c.PprofAddr = strings.TrimSpace(val)
+	case "pprof_allow_non_loopback":
+		c.PprofAllowNonLoopback = parseBool(val, false)
+	case "proxy_protocol_trusted_cidrs":
+		c.ProxyProtocolTrustedCIDRs = nil
+		for _, part := range strings.Split(val, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				c.ProxyProtocolTrustedCIDRs = append(c.ProxyProtocolTrustedCIDRs, p)
+			}
+		}
 	case "force_proxy_protocol":
 		c.ForceProxyProtocol = parseBool(val, false)
 		if c.ForceProxyProtocol {
@@ -539,7 +556,7 @@ var knownEnvKeys = []string{
 	"type", "server_type", "node_id", "soga_key", "api",
 	"webapi_url", "webapi_key", "webapi_mukey",
 	"cert_file", "key_file", "cert_mode", "cert_domain", "cert_key_length", "dns_provider", "force_close_ssl",
-	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "trust_forwarded_ip", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
+	"proxy_protocol", "force_proxy_protocol", "udp_proxy_protocol", "proxy_protocol_trusted_cidrs", "trust_forwarded_ip", "trusted_proxy_cidrs", "forwarded_ip_header", "trusted_proxy_header", "listen_ip", "listen_port",
 	"redis_ip_limit_enable", "redis_enable", "redis_ip_limit_addr", "redis_addr",
 	"redis_ip_limit_password", "redis_password", "redis_ip_limit_db", "redis_db",
 	"redis_ip_limit_tls", "redis_tls", "redis_ip_limit_expiry", "conn_limit_expiry",
@@ -557,7 +574,7 @@ var knownEnvKeys = []string{
 	"dns_cache_time", "default_dns", "dns_strategy", "dns_config_url",
 	"domain_sniff", "force_domain_sniff", "dns_file", "dns_config_file",
 	"log_level", "block_list_file", "white_list_file", "routes_file",
-	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr",
+	"enable_zero_copy", "mem_limit_mb", "gc_percent", "conn_idle_sec", "udp_idle_sec", "pprof_addr", "pprof_allow_non_loopback",
 }
 
 // ApplyEnv overlays soga-compatible environment variables (lowercase `node_id`, uppercase `NODE_ID`, and `XOGA_NODE_ID`).
@@ -759,8 +776,11 @@ force_close_ssl=false
 # proxy protocol 与 L7 中转/CDN 透传真实 IP 配置
 proxy_protocol=false
 udp_proxy_protocol=false
+# 仅接受来自这些中转 IP/CIDR 的 PROXY protocol 头（逗号分隔）；留空=接受任何来源（不安全，启动时告警）
+proxy_protocol_trusted_cidrs=
 trust_forwarded_ip=false
-# 指定信任的公网 L7 中转/CDN IP 或 CIDR（逗号分隔，支持 cloudflare 简写）
+# 指定信任的公网 L7 中转/CDN IP 或 CIDR（逗号分隔，支持 cloudflare / private 简写）
+# 默认仅信任 127.0.0.1/::1 本机反代；Docker 网桥/内网反代需显式填写网段或 private
 trusted_proxy_cidrs=
 # 转发 IP 头选择策略: auto(默认: CF边缘优先CF-Connecting-IP，其他L7中转优先X-Forwarded-For防伪造) / x-forwarded-for / x-real-ip / cf-connecting-ip
 forwarded_ip_header=auto
@@ -791,6 +811,8 @@ node_speed_limit=0
 check_interval=60
 submit_interval=60
 forbidden_bit_torrent=true
+# 禁止用户访问内网/本机/云元数据等保留地址 (默认 true；确需访问内网时设为 false 或使用 whiteList)
+ban_private_ip=true
 default_dns=
 dns_strategy=ipv4_first
 dns_config_url=

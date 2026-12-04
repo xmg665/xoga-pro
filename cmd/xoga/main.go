@@ -2,19 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/xmg665/xoga/internal/cli"
 	"github.com/xmg665/xoga/internal/config"
 	"github.com/xmg665/xoga/internal/daemon"
 	"github.com/xmg665/xoga/internal/logger"
+	"github.com/xmg665/xoga/internal/relay"
 )
 
 func main() {
@@ -65,17 +70,28 @@ func runDaemon(args []string) int {
 	if cfg.ForwardExtraPortRequested {
 		logger.Warnf("forward_extra_port_enable is unsupported by xoga. Extra ports require an external forwarder.")
 	}
-	if cfg.PprofAddr != "" {
-		go func() {
-			logger.Infof("Starting pprof diagnostic server on %s", cfg.PprofAddr)
-			_ = http.ListenAndServe(cfg.PprofAddr, nil)
-		}()
+	configureProxyProtocolTrust(cfg)
+	if !cfg.BanPrivateIP {
+		logger.Warnf("ban_private_ip=false: users may reach loopback, private networks and cloud metadata (169.254.169.254) through this node")
 	}
 
 	agent, err := daemon.NewAgent(cfg)
 	if err != nil {
 		logger.Errorf("Configuration invalid: %v", err)
 		return 1
+	}
+
+	if cfg.PprofAddr != "" {
+		srv, perr := startPprofServer(cfg.PprofAddr, cfg.PprofAllowNonLoopback)
+		if perr != nil {
+			logger.Errorf("pprof diagnostic server disabled: %v", perr)
+		} else {
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(shutdownCtx)
+			}()
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -86,4 +102,72 @@ func runDaemon(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// configureProxyProtocolTrust installs the `proxy_protocol_trusted_cidrs` allowlist for every
+// PROXY protocol listener and warns when PROXY headers would be accepted from any peer.
+func configureProxyProtocolTrust(cfg *config.Config) {
+	prefixes, invalid := relay.ParseProxyProtocolTrustedCIDRs(cfg.ProxyProtocolTrustedCIDRs)
+	if len(invalid) > 0 {
+		logger.Warnf("Ignoring invalid proxy_protocol_trusted_cidrs entries: %v", invalid)
+	}
+	if len(cfg.ProxyProtocolTrustedCIDRs) > 0 && len(prefixes) == 0 {
+		// Never silently fall back to trusting everyone when the operator asked for an allowlist.
+		logger.Errorf("proxy_protocol_trusted_cidrs contains no valid entries; PROXY protocol headers will be ignored from all peers")
+		prefixes = []netip.Prefix{netip.MustParsePrefix("::/128")} // matches no real peer
+	}
+	relay.SetDefaultProxyProtocolTrustedCIDRs(prefixes)
+	if cfg.ProxyProtocol && len(prefixes) == 0 {
+		logger.Warnf("proxy_protocol is enabled without proxy_protocol_trusted_cidrs: PROXY headers are accepted from ANY peer, so clients connecting directly can spoof their IP (bypassing device limits and IP bans). Set proxy_protocol_trusted_cidrs to your relay IPs.")
+	}
+}
+
+// isLoopbackListenAddr reports whether a host:port listen address binds only to loopback.
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+// startPprofServer serves net/http/pprof on a dedicated mux (never http.DefaultServeMux) with
+// bounded timeouts. Non-loopback addresses are refused unless allowNonLoopback is set, because
+// pprof exposes heap contents (keys, user UUIDs) and allows expensive CPU profiling.
+func startPprofServer(addr string, allowNonLoopback bool) (*http.Server, error) {
+	if !isLoopbackListenAddr(addr) {
+		if !allowNonLoopback {
+			return nil, fmt.Errorf("refusing non-loopback pprof_addr %q (use 127.0.0.1:<port>, or set pprof_allow_non_loopback=true)", addr)
+		}
+		logger.Warnf("pprof diagnostic server is bound to non-loopback address %s; anyone who can reach it can read process memory profiles", addr)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      2 * time.Minute, // must exceed ?seconds= of CPU profile / trace requests
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", addr, err)
+	}
+	logger.Infof("Starting pprof diagnostic server on %s", ln.Addr())
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			logger.Errorf("pprof diagnostic server stopped: %v", serr)
+		}
+	}()
+	return srv, nil
 }
