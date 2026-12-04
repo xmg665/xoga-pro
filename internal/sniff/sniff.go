@@ -92,6 +92,70 @@ const maxClientHelloSize = 64 * 1024
 // non-conforming but widely tolerated stacks.
 const maxTLSRecordLen = 16384 + 2048
 
+// ClientHelloIncomplete reports whether b starts with one or more valid TLS Handshake (0x16 0x03)
+// records (or a partial handshake record header) whose accumulated ClientHello handshake message
+// has not yet arrived in full (< 4 bytes or < 4 + uint24(hs[1:4]) total bytes).
+func ClientHelloIncomplete(b []byte) bool {
+	if len(b) == 0 || b[0] != 0x16 {
+		return false
+	}
+	if len(b) < 5 {
+		return len(b) < 2 || b[1] == 0x03
+	}
+
+	var hsHdr [4]byte
+	hsHdrLen := 0
+	hsLen := 0
+	pos := 0
+
+	for pos < len(b) {
+		if b[pos] != 0x16 {
+			return false
+		}
+		if pos+1 < len(b) && b[pos+1] != 0x03 {
+			return false
+		}
+		if pos+5 > len(b) {
+			return true
+		}
+		recLen := int(binary.BigEndian.Uint16(b[pos+3 : pos+5]))
+		if recLen == 0 || recLen > maxTLSRecordLen {
+			return false
+		}
+		avail := len(b) - (pos + 5)
+		take := recLen
+		if take > avail {
+			take = avail
+		}
+		chunk := b[pos+5 : pos+5+take]
+		if hsHdrLen < 4 && len(chunk) > 0 {
+			n := copy(hsHdr[hsHdrLen:4], chunk)
+			hsHdrLen += n
+			if hsHdr[0] != 0x01 {
+				return false
+			}
+		}
+		hsLen += len(chunk)
+		if hsHdrLen == 4 {
+			msgLen := int(hsHdr[1])<<16 | int(hsHdr[2])<<8 | int(hsHdr[3])
+			if msgLen > maxClientHelloSize-4 {
+				return false
+			}
+			if hsLen >= 4+msgLen {
+				return false
+			}
+		}
+		if hsLen >= maxClientHelloSize {
+			return false
+		}
+		if avail < recLen {
+			return true
+		}
+		pos += 5 + recLen
+	}
+	return true
+}
+
 // clientHelloHandshake returns the ClientHello handshake message (starting at the 4-byte
 // handshake header) carried by one or more consecutive TLS handshake records in b.
 // ClientHellos fragmented across several records (e.g. Xray "fragment" / anti-SNI-filtering
