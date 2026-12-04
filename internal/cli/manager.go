@@ -27,7 +27,12 @@ const (
 
 var (
 	validInstanceRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$`)
-	validVersionRe  = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([0-9A-Za-z.-]*)$`)
+	validVersionRe  = regexp.MustCompile(`^[vV]?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$`)
+
+	defaultConfigDir = config.DefaultConfigDir
+	defaultBinDir    = config.DefaultBinDir
+	systemdUnitDir   = "/etc/systemd/system"
+	binSymlinks      = []string{"/usr/bin/xoga", "/usr/local/bin/xoga"}
 )
 
 type InstanceInfo struct {
@@ -45,14 +50,14 @@ type InstanceInfo struct {
 
 func ResolveUnitAndConfig(instance string) (name, unit, confPath string) {
 	instance = strings.TrimSpace(instance)
-	if instance == "" || instance == "xoga" || instance == "default" {
-		return "xoga", "xoga.service", config.DefaultConfigPath
+	if instance == "" || strings.EqualFold(instance, "xoga") || strings.EqualFold(instance, "default") {
+		return "xoga", "xoga.service", filepath.Join(defaultConfigDir, "xoga.conf")
 	}
-	return instance, fmt.Sprintf("xoga@%s.service", instance), filepath.Join(config.DefaultConfigDir, instance+".conf")
+	return instance, fmt.Sprintf("xoga@%s.service", instance), filepath.Join(defaultConfigDir, instance+".conf")
 }
 
 func DiscoverInstances() []InstanceInfo {
-	entries, err := os.ReadDir(config.DefaultConfigDir)
+	entries, err := os.ReadDir(defaultConfigDir)
 	var names []string
 	seenDefault := false
 	if err == nil {
@@ -310,7 +315,7 @@ func printDetailedStatus(instance string) {
 
 func ValidateInstanceName(instance string) error {
 	instance = strings.TrimSpace(instance)
-	if instance == "" || instance == "xoga" || instance == "default" {
+	if instance == "" || strings.EqualFold(instance, "xoga") || strings.EqualFold(instance, "default") {
 		return nil
 	}
 	if !validInstanceRe.MatchString(instance) {
@@ -319,12 +324,55 @@ func ValidateInstanceName(instance string) error {
 	return nil
 }
 
+func validateConfigPair(kv string) error {
+	if strings.ContainsAny(kv, "\r\n") {
+		return fmt.Errorf("无效配置参数 %q (不能包含换行符)", kv)
+	}
+	eq := strings.IndexByte(kv, '=')
+	if eq < 0 {
+		return fmt.Errorf("无效配置参数 %q (格式应为 key=value)", kv)
+	}
+	key := strings.TrimSpace(kv[:eq])
+	if key == "" {
+		return fmt.Errorf("无效配置参数 %q (配置键名不能为空)", kv)
+	}
+	if strings.HasPrefix(key, "#") || strings.HasPrefix(key, ";") || strings.ContainsAny(key, " \t") {
+		return fmt.Errorf("无效配置键名 %q", key)
+	}
+	return nil
+}
+
+func runSystemctl(action, unit string) error {
+	out, err := exec.Command("systemctl", action, unit).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w (%s)", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func isUnitEnabled(unit string) bool {
+	return exec.Command("systemctl", "is-enabled", "--quiet", unit).Run() == nil
+}
+
+func isUnitActiveOrActivating(unit string) bool {
+	out, err := exec.Command("systemctl", "is-active", unit).Output()
+	state := strings.TrimSpace(string(out))
+	if state != "" {
+		return state == "active" || state == "activating" || state == "reloading"
+	}
+	return err == nil
+}
+
 func LifecycleAction(action, instance string) error {
 	if err := ValidateInstanceName(instance); err != nil {
 		return err
 	}
 	name, unit, confPath := ResolveUnitAndConfig(instance)
-	if (action == "start" || action == "restart") && !fileExists(confPath) {
+	if (action == "start" || action == "restart" || action == "enable") && !fileExists(confPath) {
 		return fmt.Errorf("配置文件 %s 不存在", confPath)
 	}
 	if action == "start" || action == "restart" {
@@ -356,8 +404,13 @@ func CreateInstance(args []string) error {
 		return errors.New("用法: xoga new <name> [k1=v1 k2=v2 ...]")
 	}
 	instName := strings.TrimSpace(args[0])
-	if !validInstanceRe.MatchString(instName) || instName == "xoga" {
-		return fmt.Errorf("无效实例名 %q (仅支持字母/数字/下划线/短横线，且不能为 xoga)", instName)
+	if !validInstanceRe.MatchString(instName) || strings.EqualFold(instName, "xoga") || strings.EqualFold(instName, "default") {
+		return fmt.Errorf("无效实例名 %q (仅支持字母/数字/下划线/短横线，且不能为 xoga 或 default)", instName)
+	}
+	for _, kv := range args[1:] {
+		if err := validateConfigPair(kv); err != nil {
+			return err
+		}
 	}
 	_, unit, confPath := ResolveUnitAndConfig(instName)
 	if fileExists(confPath) {
@@ -374,11 +427,11 @@ func CreateInstance(args []string) error {
 	}
 
 	_ = exec.Command("systemctl", "daemon-reload").Run()
-	if err := exec.Command("systemctl", "enable", unit).Run(); err != nil {
+	if err := runSystemctl("enable", unit); err != nil {
 		return fmt.Errorf("设置开机自启失败 (%s): %w", unit, err)
 	}
-	if len(args[1:]) > 0 {
-		if err := exec.Command("systemctl", "restart", unit).Run(); err != nil {
+	if len(applied) > 0 {
+		if err := runSystemctl("restart", unit); err != nil {
 			return fmt.Errorf("启动实例 [%s] 失败 (%s): %w", instName, unit, err)
 		}
 		fmt.Printf("%s实例 [%s] 已启动并设置开机自启%s\n", ansiGreen, instName, ansiPlain)
@@ -393,13 +446,18 @@ func RemoveInstances(names []string) error {
 	if len(names) == 0 {
 		return errors.New("用法: xoga remove <name> [name...]")
 	}
-	for _, n := range names {
-		if n == "xoga" || n == "default" {
+	trimmed := make([]string, 0, len(names))
+	for _, raw := range names {
+		n := strings.TrimSpace(raw)
+		if strings.EqualFold(n, "xoga") || strings.EqualFold(n, "default") {
 			return errors.New("默认实例不可通过 remove 删除，若需完全卸载请使用 `xoga uninstall`")
 		}
-		if !validInstanceRe.MatchString(strings.TrimSpace(n)) {
-			return fmt.Errorf("无效实例名 %q", n)
+		if !validInstanceRe.MatchString(n) {
+			return fmt.Errorf("无效实例名 %q", raw)
 		}
+		trimmed = append(trimmed, n)
+	}
+	for _, n := range trimmed {
 		_, unit, confPath := ResolveUnitAndConfig(n)
 		_ = exec.Command("systemctl", "stop", unit).Run()
 		_ = exec.Command("systemctl", "disable", unit).Run()
@@ -414,7 +472,8 @@ func RemoveInstances(names []string) error {
 func RenameInstance(oldName, newName string) error {
 	oldName = strings.TrimSpace(oldName)
 	newName = strings.TrimSpace(newName)
-	if oldName == "xoga" || oldName == "default" || newName == "xoga" || newName == "default" ||
+	if strings.EqualFold(oldName, "xoga") || strings.EqualFold(oldName, "default") ||
+		strings.EqualFold(newName, "xoga") || strings.EqualFold(newName, "default") ||
 		!validInstanceRe.MatchString(oldName) || !validInstanceRe.MatchString(newName) {
 		return errors.New("不支持重命名默认实例 xoga，或实例名称不合法")
 	}
@@ -427,16 +486,36 @@ func RenameInstance(oldName, newName string) error {
 		return fmt.Errorf("目标实例 [%s] 已存在", newName)
 	}
 
-	wasActive := InspectInstance(oldName).Active
-	_ = exec.Command("systemctl", "stop", oldUnit).Run()
-	_ = exec.Command("systemctl", "disable", oldUnit).Run()
+	wasEnabled := isUnitEnabled(oldUnit)
+	wasActive := isUnitActiveOrActivating(oldUnit)
+
+	if wasActive {
+		if err := runSystemctl("stop", oldUnit); err != nil {
+			return fmt.Errorf("停止原实例 [%s] 失败 (%s): %w", oldName, oldUnit, err)
+		}
+	} else {
+		_ = exec.Command("systemctl", "stop", oldUnit).Run()
+	}
+	if wasEnabled {
+		if err := runSystemctl("disable", oldUnit); err != nil {
+			return fmt.Errorf("取消原实例开机自启失败 (%s): %w", oldUnit, err)
+		}
+	} else {
+		_ = exec.Command("systemctl", "disable", oldUnit).Run()
+	}
 
 	if err := os.Rename(oldConf, newConf); err != nil {
 		return err
 	}
-	_ = exec.Command("systemctl", "enable", newUnit).Run()
+	if wasEnabled {
+		if err := runSystemctl("enable", newUnit); err != nil {
+			return fmt.Errorf("设置新实例开机自启失败 (%s): %w", newUnit, err)
+		}
+	}
 	if wasActive {
-		_ = exec.Command("systemctl", "start", newUnit).Run()
+		if err := runSystemctl("start", newUnit); err != nil {
+			return fmt.Errorf("启动新实例 [%s] 失败 (%s): %w", newName, newUnit, err)
+		}
 	}
 	fmt.Printf("%s实例 [%s] 已重命名为 [%s]%s\n", ansiGreen, oldName, newName, ansiPlain)
 	return nil
@@ -444,19 +523,21 @@ func RenameInstance(oldName, newName string) error {
 
 func HandleConfigCmd(args []string) error {
 	instance := "xoga"
-	var pairs []string
-	for i, a := range args {
-		if strings.Contains(a, "=") {
-			pairs = append(pairs, a)
-		} else if i == 0 {
-			instance = a
-		}
+	pairArgs := args
+	if len(args) > 0 && !strings.Contains(args[0], "=") {
+		instance = args[0]
+		pairArgs = args[1:]
 	}
 	if err := ValidateInstanceName(instance); err != nil {
 		return err
 	}
+	for _, kv := range pairArgs {
+		if err := validateConfigPair(kv); err != nil {
+			return err
+		}
+	}
 	name, _, confPath := ResolveUnitAndConfig(instance)
-	if len(pairs) == 0 {
+	if len(pairArgs) == 0 {
 		data, err := os.ReadFile(confPath)
 		if err != nil {
 			return err
@@ -468,7 +549,7 @@ func HandleConfigCmd(args []string) error {
 		return fmt.Errorf("实例 %q 不存在 (%s)，如需新建请使用 `xoga new %s ...`", name, confPath, name)
 	}
 
-	applied, err := config.UpdateFile(confPath, pairs)
+	applied, err := config.UpdateFile(confPath, pairArgs)
 	if err != nil {
 		return err
 	}
@@ -573,32 +654,49 @@ func RunOnlineUpdate(targetVer string) int {
 }
 
 func RunUninstall(skipConfirm bool) int {
-	if !skipConfirm {
-		fmt.Print("确定要完全卸载 xoga 及所有实例配置吗? [y/N]: ")
-		sc := bufio.NewScanner(os.Stdin)
-		if !sc.Scan() {
-			return 0
-		}
-		ans := strings.ToLower(strings.TrimSpace(sc.Text()))
-		if ans != "y" && ans != "yes" {
-			fmt.Println("已取消卸载")
-			return 0
-		}
+	if skipConfirm {
+		performUninstall()
+		return 0
 	}
+	_, code := RunUninstallWithReader(bufio.NewReader(os.Stdin))
+	return code
+}
 
+func RunUninstallWithReader(r *bufio.Reader) (uninstalled bool, code int) {
+	if r == nil {
+		r = bufio.NewReader(os.Stdin)
+	}
+	fmt.Print("确定要完全卸载 xoga 及所有实例配置吗? [y/N]: ")
+	ans, ok := readTrimmed(r)
+	if !ok {
+		fmt.Println("已取消卸载")
+		return false, 0
+	}
+	ans = strings.ToLower(ans)
+	if ans != "y" && ans != "yes" {
+		fmt.Println("已取消卸载")
+		return false, 0
+	}
+	performUninstall()
+	return true, 0
+}
+
+func performUninstall() {
 	for _, inst := range DiscoverInstances() {
 		_ = exec.Command("systemctl", "stop", inst.UnitName).Run()
 		_ = exec.Command("systemctl", "disable", inst.UnitName).Run()
 	}
-	_ = os.Remove("/etc/systemd/system/xoga.service")
-	_ = os.Remove("/etc/systemd/system/xoga@.service")
+	_ = os.Remove(filepath.Join(systemdUnitDir, "xoga.service"))
+	_ = os.Remove(filepath.Join(systemdUnitDir, "xoga@.service"))
 	_ = exec.Command("systemctl", "daemon-reload").Run()
 	_ = exec.Command("systemctl", "reset-failed").Run()
-	_ = os.RemoveAll(config.DefaultConfigDir)
-	_ = os.RemoveAll(config.DefaultBinDir)
+	_ = os.RemoveAll(defaultConfigDir)
+	_ = os.RemoveAll(defaultBinDir)
+	for _, link := range binSymlinks {
+		_ = os.Remove(link)
+	}
 
-	fmt.Printf("\n%sxoga 已卸载完成。如需移除管理命令可执行: rm -f /usr/bin/xoga%s\n", ansiGreen, ansiPlain)
-	return 0
+	fmt.Printf("\n%sxoga 已卸载完成%s\n", ansiGreen, ansiPlain)
 }
 
 func firstArg(s []string) string {

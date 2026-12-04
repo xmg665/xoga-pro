@@ -20,6 +20,12 @@ const (
 	LevelNone
 )
 
+const (
+	defaultBufCap     = 512
+	maxRetainedBufCap = 8192
+	hexDigits         = "0123456789abcdef"
+)
+
 func ParseLevel(s string) Level {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "debug":
@@ -65,14 +71,14 @@ var std = New(os.Stdout, LevelInfo)
 func New(out io.Writer, level Level) *Logger {
 	l := &Logger{
 		out: out,
-		buf: make([]byte, 0, 512),
+		buf: make([]byte, 0, defaultBufCap),
 	}
 	l.level.Store(int32(level))
 	return l
 }
 
 func SetLevel(level Level) { std.SetLevel(level) }
-func Default() *Logger    { return std }
+func Default() *Logger     { return std }
 
 func (l *Logger) SetLevel(level Level) {
 	l.level.Store(int32(level))
@@ -80,6 +86,39 @@ func (l *Logger) SetLevel(level Level) {
 
 func (l *Logger) Enabled(level Level) bool {
 	return int32(level) >= l.level.Load()
+}
+
+func needsLogSanitize(b byte) bool {
+	return (b < 0x20 && b != '\t') || b == 0x7f
+}
+
+func sanitizeLogBody(buf []byte, prefixLen int) []byte {
+	firstDirty := -1
+	for i := prefixLen; i < len(buf); i++ {
+		if needsLogSanitize(buf[i]) {
+			firstDirty = i
+			break
+		}
+	}
+	if firstDirty < 0 {
+		return buf
+	}
+	clean := make([]byte, 0, len(buf)+16)
+	clean = append(clean, buf[:firstDirty]...)
+	for i := firstDirty; i < len(buf); i++ {
+		b := buf[i]
+		switch {
+		case b == '\n':
+			clean = append(clean, '\\', 'n')
+		case b == '\r':
+			clean = append(clean, '\\', 'r')
+		case needsLogSanitize(b):
+			clean = append(clean, '\\', 'x', hexDigits[b>>4], hexDigits[b&0x0f])
+		default:
+			clean = append(clean, b)
+		}
+	}
+	return clean
 }
 
 func (l *Logger) logf(level Level, format string, args ...any) {
@@ -95,11 +134,17 @@ func (l *Logger) logf(level Level, format string, args ...any) {
 	l.buf = append(l.buf, '[')
 	l.buf = append(l.buf, level.String()...)
 	l.buf = append(l.buf, ']', ' ')
+	prefixLen := len(l.buf)
 	l.buf = fmt.Appendf(l.buf, format, args...)
-	if len(l.buf) == 0 || l.buf[len(l.buf)-1] != '\n' {
-		l.buf = append(l.buf, '\n')
+	if strings.HasSuffix(format, "\n") && len(l.buf) > prefixLen && l.buf[len(l.buf)-1] == '\n' {
+		l.buf = l.buf[:len(l.buf)-1]
 	}
+	l.buf = sanitizeLogBody(l.buf, prefixLen)
+	l.buf = append(l.buf, '\n')
 	_, _ = l.out.Write(l.buf)
+	if cap(l.buf) > maxRetainedBufCap {
+		l.buf = nil
+	}
 }
 
 func (l *Logger) Debugf(format string, args ...any) { l.logf(LevelDebug, format, args...) }
