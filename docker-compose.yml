@@ -1,6 +1,6 @@
 services:
   xoga:
-    image: ghcr.io/xmg665/xoga:latest
+    image: ghcr.io/xmg665/xoga-pro:latest
     build: .
     container_name: xoga-node
     restart: always

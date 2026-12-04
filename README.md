@@ -54,13 +54,13 @@
 
 ### 1. 标准一键安装
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh)
 ```
 
 ### 2. 安装同时直接写入节点配置并启动（支持单进程多节点聚合）
 ```bash
 # 对接 V2Board / Xboard
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh) \
   type=v2board \
   server_type=vless \
   node_id=1 \
@@ -68,7 +68,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
   webapi_key=your_communication_token
 
 # 对接 SSPanel-UIM（单进程同时聚合承载多个节点）
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh) \
   type=sspanel-uim \
   server_type=v2ray \
   node_id=781,782,783,784 \
@@ -92,7 +92,7 @@ docker run -d \
   -e webapi_key=your_mu_key \
   -e proxy_protocol=true \
   -v /etc/sg/aomen.toml:/etc/soga/routes.toml \
-  ghcr.io/xmg665/xoga:latest
+  ghcr.io/xmg665/xoga-pro:latest
 ```
 更多 `docker-compose.yml`、多开实例（`xoga new`）与迁移示例请阅读 👉 **[docs/DOCKER_AND_SCRIPT_GUIDE.md](docs/DOCKER_AND_SCRIPT_GUIDE.md)**。
 
@@ -185,7 +185,7 @@ pprof_allow_non_loopback=false # 设为 true 才允许 pprof 监听非回环地�
 ## 本地源码编译
 
 ```bash
-git clone https://github.com/xmg665/xoga.git
-cd xoga
+git clone https://github.com/xmg665/xoga-pro.git
+cd xoga-pro
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o xoga ./cmd/xoga
 ```

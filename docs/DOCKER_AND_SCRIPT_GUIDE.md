@@ -8,7 +8,7 @@
 
 ### 1. 标准一键安装
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh)
 ```
 安装完成后会自动生成默认配置文件 `/etc/xoga/xoga.conf`、`routes.toml`、`dns.yml`、`blockList`、`whiteList`，并注册开机自启服务 `xoga.service`。
 
@@ -16,7 +16,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh)
 
 #### 对接 V2Board / Xboard / NewV2Board
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh) \
   type=xboard \
   server_type=vless \
   node_id=1 \
@@ -26,7 +26,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
 
 #### 对接 SSPanel-UIM / Metron（支持单进程同时跑几十个节点！）
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh) \
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh) \
   type=sspanel-uim \
   server_type=v2ray \
   node_id=781,782,783,784,785 \
@@ -87,7 +87,7 @@ xoga log aomen -f
 
 ```bash
 # 1. 安装 xoga
-bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/xmg665/xoga-pro/main/install.sh)
 
 # 2. 直接复用现有 soga 配置与分流规则
 cp -f /etc/soga/soga.conf /etc/xoga/xoga.conf
@@ -125,7 +125,7 @@ docker run -d \
   -e proxy_protocol=true \
   -e v2ray_reduce_memory=true \
   -v /etc/sg/aomen.toml:/etc/soga/routes.toml \
-  ghcr.io/xmg665/xoga:latest
+  ghcr.io/xmg665/xoga-pro:latest
 ```
 
 > **多节点容器提示**：环境变量 `-e node_id=781,782,783,784` 同样支持单容器同时聚合运行数十个节点！
@@ -146,7 +146,7 @@ docker run -d \
   --net host \
   --ulimit nofile=1048576:1048576 \
   -v /etc/xoga:/etc/xoga \
-  ghcr.io/xmg665/xoga:latest run -c /etc/xoga/xoga.conf
+  ghcr.io/xmg665/xoga-pro:latest run -c /etc/xoga/xoga.conf
 ```
 
 ---
@@ -158,7 +158,7 @@ docker run -d \
 ```yaml
 services:
   xoga:
-    image: ghcr.io/xmg665/xoga:latest
+    image: ghcr.io/xmg665/xoga-pro:latest
     container_name: xoga-node
     restart: always
     network_mode: host
@@ -195,8 +195,8 @@ docker compose pull && docker compose up -d   # 一键拉取最新镜像并平�
 如果服务器不方便拉取 `ghcr.io`，可直接在本地 10 秒构建镜像：
 
 ```bash
-git clone https://github.com/xmg665/xoga.git
-cd xoga
+git clone https://github.com/xmg665/xoga-pro.git
+cd xoga-pro
 docker build -t xoga:latest .
 
 # 使用本地构建的 xoga:latest 启动

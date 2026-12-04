@@ -25,7 +25,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve Release Ref
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${INPUT_TAG}" ]]; then
+            CAND="${INPUT_TAG#[vV]}"
+            if git rev-parse -q --verify "refs/tags/v${CAND}" >/dev/null 2>&1; then
+              git checkout "v${CAND}"
+            elif git rev-parse -q --verify "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+              git checkout "${INPUT_TAG}"
+            fi
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -50,10 +63,14 @@ jobs:
           fi
           TAG="v${VER}"
           COMMIT="$(git rev-parse --short HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          IMAGE_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
           echo "COMMIT=${COMMIT}" >> "${GITHUB_ENV}"
+          echo "FULL_SHA=${FULL_SHA}" >> "${GITHUB_ENV}"
           echo "BUILD_TIME=${BUILD_TIME}" >> "${GITHUB_ENV}"
+          echo "IMAGE_REPO=${IMAGE_REPO}" >> "${GITHUB_ENV}"
           mkdir -p dist
 
           for ARCH in amd64 arm64; do
@@ -88,7 +105,7 @@ jobs:
                 exit 0
               fi
             else
-              if gh release create "${TAG}" "${ASSETS[@]}" --title "${TAG}" --generate-notes "${PRERELEASE_ARGS[@]}"; then
+              if gh release create "${TAG}" "${ASSETS[@]}" --target "${FULL_SHA}" --title "${TAG}" --generate-notes "${PRERELEASE_ARGS[@]}"; then
                 echo "Release ${TAG} created successfully."
                 exit 0
               fi
@@ -121,5 +138,5 @@ jobs:
             COMMIT=${{ env.COMMIT }}
             BUILD_TIME=${{ env.BUILD_TIME }}
           tags: |
-            ghcr.io/xmg665/xoga:${{ env.RELEASE_TAG }}
-            ${{ !contains(env.RELEASE_TAG, '-') && 'ghcr.io/xmg665/xoga:latest' || '' }}
+            ${{ env.IMAGE_REPO }}:${{ env.RELEASE_TAG }}
+            ${{ !contains(env.RELEASE_TAG, '-') && format('{0}:latest', env.IMAGE_REPO) || '' }}
