@@ -16,8 +16,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/xmg665/xoga/internal/config"
@@ -67,6 +69,9 @@ func newACMEHTTPServer() *http.Server {
 			http.NotFound(w, r)
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       15 * time.Second,
 	}
 }
 
@@ -202,7 +207,28 @@ func BuildTLSConfig(cfg *config.Config, serverName string) (*TLSProvider, error)
 	return BuildTLSConfigWithALPN(cfg, serverName, []string{"h2", "http/1.1"})
 }
 
+func dedupNextProtos(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if p == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range out {
+			if existing == p {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func BuildTLSConfigWithALPN(cfg *config.Config, serverName string, nextProtos []string) (*TLSProvider, error) {
+	nextProtos = dedupNextProtos(nextProtos)
 	if len(nextProtos) == 0 {
 		nextProtos = []string{"h2", "http/1.1"}
 	}
@@ -242,7 +268,7 @@ func BuildTLSConfigWithALPN(cfg *config.Config, serverName string, nextProtos []
 		mgr := registerACMEManager(domain, cacheDir)
 		tc := mgr.TLSConfig()
 		tc.MinVersion = tls.VersionTLS12
-		tc.NextProtos = append(tc.NextProtos, nextProtos...)
+		tc.NextProtos = dedupNextProtos(append(append([]string(nil), nextProtos...), acme.ALPNProto))
 		return &TLSProvider{
 			tlsConfig:  tc,
 			acmeDomain: domain,
@@ -278,25 +304,52 @@ func (p *TLSProvider) Close() {
 	}
 }
 
+const defaultCertReloadInterval = 60 * time.Second
+
 type certReloader struct {
 	certFile string
 	keyFile  string
-	mu       sync.RWMutex
-	cert     *tls.Certificate
+	interval time.Duration
+	statFn   func(string) (os.FileInfo, error)
+
+	cert      atomic.Pointer[tls.Certificate]
+	nextCheck atomic.Int64 // UnixNano timestamp for next mtime check
+
+	reloadMu sync.Mutex
 	modTime  time.Time
-	lastChk  time.Time
 }
 
 func newCertReloader(certFile, keyFile string) (*certReloader, error) {
-	r := &certReloader{certFile: certFile, keyFile: keyFile}
+	r := &certReloader{
+		certFile: certFile,
+		keyFile:  keyFile,
+		interval: defaultCertReloadInterval,
+	}
 	if err := r.reload(); err != nil {
 		return nil, err
 	}
 	return r, nil
 }
 
+func (r *certReloader) checkInterval() time.Duration {
+	if r.interval > 0 {
+		return r.interval
+	}
+	return defaultCertReloadInterval
+}
+
+func (r *certReloader) stat(path string) (os.FileInfo, error) {
+	if r.statFn != nil {
+		return r.statFn(path)
+	}
+	return os.Stat(path)
+}
+
 func (r *certReloader) reload() error {
-	st, err := os.Stat(r.certFile)
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+
+	st, err := r.stat(r.certFile)
 	if err != nil {
 		return err
 	}
@@ -304,36 +357,34 @@ func (r *certReloader) reload() error {
 	if err != nil {
 		return err
 	}
-	r.cert = &pair
 	r.modTime = st.ModTime()
-	r.lastChk = time.Now()
+	r.cert.Store(&pair)
+	r.nextCheck.Store(time.Now().Add(r.checkInterval()).UnixNano())
 	return nil
 }
 
 func (r *certReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	now := time.Now()
-	r.mu.RLock()
-	c := r.cert
-	needCheck := now.Sub(r.lastChk) > 60*time.Second
-	r.mu.RUnlock()
-
-	if !needCheck {
-		return c, nil
+	if now.UnixNano() <= r.nextCheck.Load() {
+		return r.cert.Load(), nil
 	}
+	if !r.reloadMu.TryLock() {
+		return r.cert.Load(), nil
+	}
+	defer r.reloadMu.Unlock()
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if now.Sub(r.lastChk) > 60*time.Second {
-		r.lastChk = now
-		if st, err := os.Stat(r.certFile); err == nil && !st.ModTime().Equal(r.modTime) {
+	if now.UnixNano() > r.nextCheck.Load() {
+		r.nextCheck.Store(now.Add(r.checkInterval()).UnixNano())
+		if st, err := r.stat(r.certFile); err == nil && !st.ModTime().Equal(r.modTime) {
 			if pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile); err == nil {
-				r.cert = &pair
 				r.modTime = st.ModTime()
+				r.cert.Store(&pair)
 				logger.Infof("Reloaded updated TLS certificate from %s", r.certFile)
 			}
 		}
+		r.nextCheck.Store(time.Now().Add(r.checkInterval()).UnixNano())
 	}
-	return r.cert, nil
+	return r.cert.Load(), nil
 }
 
 func generateSelfSignedCert(commonName string) (tls.Certificate, error) {

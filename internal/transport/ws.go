@@ -660,6 +660,7 @@ type wsConn struct {
 	closeOnce  sync.Once
 
 	readMu      sync.Mutex
+	readEOF     bool
 	pending     []byte
 	frameRem    int64
 	maskKey     [4]byte
@@ -667,7 +668,7 @@ type wsConn struct {
 	maskPos     int
 	hdrBuf      [14]byte // preserves partial WS frame header across read timeouts
 	hdrRead     int
-	ctrlOp      byte // 0=none, 0x9=ping, 0xFF=discard
+	ctrlOp      byte // 0=none, 0x8=close, 0x9=ping, 0xFF=discard
 	ctrlRem     int64
 	ctrlMasked  bool
 	ctrlMaskKey [4]byte
@@ -677,6 +678,22 @@ type wsConn struct {
 	writeMu       sync.Mutex
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
+
+	// Control replies (Pong 0xA and Close 0x8) queued by Read so Read never blocks on writeMu
+	// when a concurrent download Write is stalled on a slow client/CDN.
+	ctrlWriteMu  sync.Mutex
+	pongPending  bool
+	pongData     [125]byte
+	pongLen      int
+	closeSent    bool
+	closePending bool
+}
+
+func (w *wsConn) writer() io.Writer {
+	if w.rawWriter != nil {
+		return w.rawWriter
+	}
+	return w.Conn
 }
 
 func (w *wsConn) IsBufferedStream() bool { return true }
@@ -708,6 +725,10 @@ func (w *wsConn) Read(p []byte) (int, error) {
 	w.readMu.Lock()
 	defer w.readMu.Unlock()
 
+	if w.readEOF {
+		return 0, io.EOF
+	}
+
 	if len(w.pending) > 0 {
 		n := copy(p, w.pending)
 		w.pending = w.pending[n:]
@@ -719,6 +740,26 @@ func (w *wsConn) Read(p []byte) (int, error) {
 	}
 	for w.frameRem == 0 {
 		if w.ctrlOp != 0 {
+			if w.ctrlOp == 0x8 {
+				var discardBuf [125]byte
+				for w.ctrlRem > 0 {
+					n, err := w.br.Read(discardBuf[:w.ctrlRem])
+					w.ctrlRem -= int64(n)
+					if w.ctrlRem <= 0 {
+						break
+					}
+					if err != nil {
+						w.ctrlOp = 0
+						w.readEOF = true
+						w.queueClose()
+						return 0, io.EOF
+					}
+				}
+				w.ctrlOp = 0
+				w.readEOF = true
+				w.queueClose()
+				return 0, io.EOF
+			}
 			if w.ctrlOp == 0x9 {
 				for w.ctrlRem > 0 {
 					n, err := w.br.Read(w.ctrlBuf[w.ctrlRead : w.ctrlRead+int(w.ctrlRem)])
@@ -739,7 +780,7 @@ func (w *wsConn) Read(p []byte) (int, error) {
 				}
 				w.ctrlOp = 0
 				w.ctrlRead = 0
-				_ = w.writeControlFrame(0xA, pingData)
+				w.queuePong(pingData)
 				continue
 			}
 			var discardBuf [256]byte
@@ -828,11 +869,17 @@ func (w *wsConn) Read(p []byte) (int, error) {
 			w.masked = masked
 			w.maskKey = mkey
 			w.maskPos = 0
-		case 0x8: // close
-			return 0, io.EOF
-		case 0x9: // ping -> reply pong
+		case 0x8: // close -> discard payload, latch sticky EOF, best-effort reply 0x88 0x00 once
 			if payLen == 0 {
-				_ = w.writeControlFrame(0xA, nil)
+				w.readEOF = true
+				w.queueClose()
+				return 0, io.EOF
+			}
+			w.ctrlOp = 0x8
+			w.ctrlRem = payLen
+		case 0x9: // ping -> reply pong without blocking on writeMu
+			if payLen == 0 {
+				w.queuePong(nil)
 			} else {
 				w.ctrlOp = 0x9
 				w.ctrlRem = payLen
@@ -891,7 +938,7 @@ func (w *wsConn) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
+	defer w.unlockWrite()
 
 	var hdr [10]byte
 	hdr[0] = 0x82 // FIN=1, Opcode=2 (binary)
@@ -913,7 +960,7 @@ func (w *wsConn) Write(p []byte) (int, error) {
 	// Use net.Buffers (writev / scatter-gather I/O) against unwrapped *net.TCPConn
 	// so even under ProxyProtocol (`proxy_protocol=true`), WS header + payload emit in 1 single writev(2) syscall!
 	bufs := net.Buffers{hdr[:hdrLen], p}
-	if _, err := bufs.WriteTo(w.rawWriter); err != nil {
+	if _, err := bufs.WriteTo(w.writer()); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -928,7 +975,7 @@ func (w *wsConn) WritePrependWSFrame(buf []byte, payloadOffset int) error {
 		return nil
 	}
 	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
+	defer w.unlockWrite()
 
 	var hdrStart int
 	switch {
@@ -948,9 +995,10 @@ func (w *wsConn) WritePrependWSFrame(buf []byte, payloadOffset int) error {
 		binary.BigEndian.PutUint64(buf[hdrStart+2:payloadOffset], uint64(n))
 	}
 
+	dst := w.writer()
 	frame := buf[hdrStart:]
 	for len(frame) > 0 {
-		nw, err := w.rawWriter.Write(frame)
+		nw, err := dst.Write(frame)
 		if err != nil {
 			return err
 		}
@@ -978,27 +1026,109 @@ func (w *wsConn) SetDeadline(t time.Time) error {
 	return err
 }
 
+func (w *wsConn) queuePong(data []byte) {
+	w.ctrlWriteMu.Lock()
+	w.pongLen = copy(w.pongData[:], data)
+	w.pongPending = true
+	w.ctrlWriteMu.Unlock()
+	if w.writeMu.TryLock() {
+		w.unlockWrite()
+	}
+}
+
+func (w *wsConn) queueClose() {
+	w.ctrlWriteMu.Lock()
+	if w.closeSent {
+		w.ctrlWriteMu.Unlock()
+		return
+	}
+	w.closeSent = true
+	w.closePending = true
+	w.ctrlWriteMu.Unlock()
+	if w.writeMu.TryLock() {
+		w.unlockWrite()
+	}
+}
+
+func (w *wsConn) hasPendingCtrl() bool {
+	w.ctrlWriteMu.Lock()
+	defer w.ctrlWriteMu.Unlock()
+	return w.pongPending || w.closePending
+}
+
+func (w *wsConn) flushPendingCtrlLocked() {
+	for {
+		w.ctrlWriteMu.Lock()
+		sendPong := w.pongPending
+		var pongBuf [125]byte
+		var pongN int
+		if sendPong {
+			pongN = copy(pongBuf[:], w.pongData[:w.pongLen])
+			w.pongPending = false
+		}
+		sendClose := w.closePending
+		if sendClose {
+			w.closePending = false
+		}
+		w.ctrlWriteMu.Unlock()
+
+		if !sendPong && !sendClose {
+			return
+		}
+		if sendPong {
+			_ = w.writeControlFrameLocked(0xA, pongBuf[:pongN])
+		}
+		if sendClose {
+			_ = w.writeControlFrameLocked(0x8, nil)
+		}
+	}
+}
+
+func (w *wsConn) unlockWrite() {
+	for {
+		w.flushPendingCtrlLocked()
+		w.writeMu.Unlock()
+		if !w.hasPendingCtrl() || !w.writeMu.TryLock() {
+			return
+		}
+	}
+}
+
 func (w *wsConn) writeControlFrame(opcode byte, payload []byte) error {
+	w.writeMu.Lock()
+	defer w.unlockWrite()
+	return w.writeControlFrameLocked(opcode, payload)
+}
+
+func (w *wsConn) writeControlFrameLocked(opcode byte, payload []byte) error {
+	dst := w.writer()
+	if dst == nil {
+		return nil
+	}
 	if len(payload) > 125 {
 		payload = payload[:125]
 	}
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
 
-	w.deadlineMu.Lock()
-	pongDL := time.Now().Add(5 * time.Second)
-	if w.writeDeadline.IsZero() || pongDL.Before(w.writeDeadline) {
-		_ = w.Conn.SetWriteDeadline(pongDL)
-	}
-	w.deadlineMu.Unlock()
-	defer func() {
+	if w.Conn != nil {
 		w.deadlineMu.Lock()
-		_ = w.Conn.SetWriteDeadline(w.writeDeadline)
+		pongDL := time.Now().Add(5 * time.Second)
+		if w.writeDeadline.IsZero() || pongDL.Before(w.writeDeadline) {
+			_ = w.Conn.SetWriteDeadline(pongDL)
+		}
 		w.deadlineMu.Unlock()
-	}()
+		defer func() {
+			w.deadlineMu.Lock()
+			_ = w.Conn.SetWriteDeadline(w.writeDeadline)
+			w.deadlineMu.Unlock()
+		}()
+	}
 
 	hdr := [2]byte{0x80 | opcode, byte(len(payload))}
+	if len(payload) == 0 {
+		_, err := dst.Write(hdr[:])
+		return err
+	}
 	bufs := net.Buffers{hdr[:], payload}
-	_, err := bufs.WriteTo(w.rawWriter)
+	_, err := bufs.WriteTo(dst)
 	return err
 }

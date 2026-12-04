@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -288,15 +289,17 @@ func evpBytesToKey(password string, keyLen int) []byte {
 
 // Server manages the active TCP/TLS/WS listener and UDP packet listener for a node.
 type Server struct {
-	cfg               *config.Config
-	spec              *panel.NodeSpec
-	tracker           *stats.Tracker
-	dnsRes            *dns.Resolver
-	ssSpec            ssCipherSpec
-	ssPSK             []byte
-	ssPSKBlk          cipher.Block
-	trustedProxyCIDRs []netip.Prefix
-	forwardedIPHeader transport.ForwardedIPHeaderMode
+	cfg                         *config.Config
+	spec                        *panel.NodeSpec
+	tracker                     *stats.Tracker
+	dnsRes                      *dns.Resolver
+	ssSpec                      ssCipherSpec
+	ssPSK                       []byte
+	ssPSKBlk                    cipher.Block
+	trustedProxyCIDRs           []netip.Prefix
+	forwardedIPHeader           transport.ForwardedIPHeaderMode
+	proxyProtoTrusted           []netip.Prefix
+	proxyProtoTrustedConfigured bool
 
 	ipHints ipHintCache
 	hotRing hotUserRing
@@ -397,13 +400,32 @@ func NewServer(cfg *config.Config, spec *panel.NodeSpec, tracker *stats.Tracker,
 	if !validFwdMode {
 		logger.Warnf("[node %d] Ignoring invalid forwarded_ip_header %q (supported: auto, x-forwarded-for, x-real-ip, cf-connecting-ip); using auto", cfg.NodeID, cfg.ForwardedIPHeader)
 	}
+	var proxyProtoEntries []string
+	for _, raw := range cfg.ProxyProtocolTrustedCIDRs {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				proxyProtoEntries = append(proxyProtoEntries, trimmed)
+			}
+		}
+	}
+	proxyProtoConfigured := len(proxyProtoEntries) > 0
+	proxyProtoTrusted, invalidPPCIDRs := relay.ParseProxyProtocolTrustedCIDRs(proxyProtoEntries)
+	if len(invalidPPCIDRs) > 0 {
+		logger.Warnf("[node %d] Ignoring invalid proxy_protocol_trusted_cidrs entries: %v", cfg.NodeID, invalidPPCIDRs)
+	}
+	if proxyProtoConfigured && len(proxyProtoTrusted) == 0 {
+		logger.Errorf("[node %d] proxy_protocol_trusted_cidrs contains no valid entries; PROXY protocol headers will be ignored from all peers", cfg.NodeID)
+		proxyProtoTrusted = []netip.Prefix{netip.MustParsePrefix("::/128")}
+	}
 	s := &Server{
-		cfg:               cfg,
-		spec:              spec,
-		tracker:           tracker,
-		dnsRes:            res,
-		trustedProxyCIDRs: trustedCIDRs,
-		forwardedIPHeader: fwdHeaderMode,
+		cfg:                         cfg,
+		spec:                        spec,
+		tracker:                     tracker,
+		dnsRes:                      res,
+		trustedProxyCIDRs:           trustedCIDRs,
+		forwardedIPHeader:           fwdHeaderMode,
+		proxyProtoTrusted:           proxyProtoTrusted,
+		proxyProtoTrustedConfigured: proxyProtoConfigured,
 	}
 	s.aclEng.Store(initialACL)
 
@@ -438,8 +460,48 @@ func (s *Server) SSKeySize() int {
 	return 0
 }
 
+func sameUserSlices(a, b *UserIndex) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if len(a.Users) != len(b.Users) || len(a.VMessUsers) != len(b.VMessUsers) || len(a.SSUsers) != len(b.SSUsers) {
+		return false
+	}
+	for i := range a.Users {
+		if a.Users[i] != b.Users[i] {
+			return false
+		}
+	}
+	for i := range a.VMessUsers {
+		if a.VMessUsers[i].User != b.VMessUsers[i].User || a.VMessUsers[i].CmdKey != b.VMessUsers[i].CmdKey {
+			return false
+		}
+	}
+	for i := range a.SSUsers {
+		if a.SSUsers[i].User != b.SSUsers[i].User || !bytes.Equal(a.SSUsers[i].MasterKey, b.SSUsers[i].MasterKey) {
+			return false
+		}
+	}
+	return true
+}
+
+func resetIPHints(c *ipHintCache) {
+	for i := range c.slots {
+		c.slots[i].Store(0)
+	}
+}
+
 func (s *Server) UpdateUsers(idx *UserIndex) {
-	s.userIdx.Store(idx)
+	if s.spec != nil && s.spec.Protocol == "shadowsocks" && idx != nil && (!idx.ssExactMode || idx.ssCipher != s.ssSpec.name) {
+		idx = BuildUserIndexForCipher("shadowsocks", s.spec.Cipher, idx.Users)
+	}
+	prev := s.userIdx.Swap(idx)
+	if !sameUserSlices(prev, idx) {
+		resetIPHints(&s.ipHints)
+	}
 	s.hotRing.Reset()
 	s.legacy.sync(idx)
 }
@@ -477,8 +539,10 @@ func (s *Server) Start() error {
 	ln := rawLn
 	if s.cfg.ProxyProtocol {
 		ln = &relay.ProxyProtoListener{
-			Listener:      ln,
-			RequireHeader: s.cfg.ForceProxyProtocol,
+			Listener:               ln,
+			RequireHeader:          s.cfg.ForceProxyProtocol,
+			TrustedCIDRs:           s.proxyProtoTrusted,
+			TrustedCIDRsConfigured: s.proxyProtoTrustedConfigured,
 		}
 	}
 
@@ -499,7 +563,12 @@ func (s *Server) Start() error {
 		}
 		ln = rln
 	} else if needTLS {
-		tp, err := transport.BuildTLSConfig(s.cfg, s.spec.ServerName)
+		var tp *transport.TLSProvider
+		if s.spec.Network == "ws" {
+			tp, err = transport.BuildTLSConfigWithALPN(s.cfg, s.spec.ServerName, []string{"http/1.1"})
+		} else {
+			tp, err = transport.BuildTLSConfig(s.cfg, s.spec.ServerName)
+		}
 		if err != nil {
 			_ = rawLn.Close()
 			return fmt.Errorf("init TLS: %w", err)
@@ -687,20 +756,8 @@ func (s *Server) peekInitialPayloadWithTimeout(clientConn net.Conn, wait time.Du
 		return nil, nil
 	}
 
-	// Reassemble fragmented / post-quantum TLS ClientHello records within same wait budget
-	for attempt := 0; attempt < 8 && n < len(buf); attempt++ {
-		needMore := false
-		if n < 5 && buf[0] == 0x16 {
-			needMore = true
-		} else if n >= 5 && buf[0] == 0x16 && buf[1] == 0x03 {
-			recLen := 5 + int(binary.BigEndian.Uint16(buf[3:5]))
-			if n < recLen && recLen <= len(buf) {
-				needMore = true
-			}
-		}
-		if !needMore {
-			break
-		}
+	// Reassemble fragmented / post-quantum / multi-record TLS ClientHello payloads within same wait budget.
+	for attempt := 0; attempt < 32 && n < len(buf) && sniff.ClientHelloIncomplete(buf[:n]); attempt++ {
 		m, rerr := clientConn.Read(buf[n:])
 		n += m
 		if rerr != nil || m == 0 {

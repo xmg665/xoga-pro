@@ -1221,6 +1221,7 @@ device_limit_enable=true
 user_conn_limit=1
 check_interval=60
 submit_interval=60
+ban_private_ip=false
 log_level=info
 `, xogaBackendPort, panelSrv.URL)
 		if err := os.WriteFile(haXogaConf, []byte(haXogaConfText), 0600); err != nil {

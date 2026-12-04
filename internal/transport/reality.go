@@ -26,6 +26,12 @@ const (
 	// DefaultRealityMaxPendingHandshakes caps concurrently in-flight REALITY handshakes. When the cap
 	// is reached the listener stops calling accept(2) so excess clients wait in the kernel backlog.
 	DefaultRealityMaxPendingHandshakes = 1024
+	// DefaultRealityFallbackIdleTimeout bounds idle periods during camouflage fallback forwarding
+	// while refreshing on active transfers so dead/idle probes cannot leak FDs forever.
+	DefaultRealityFallbackIdleTimeout = 30 * time.Second
+	// DefaultRealityFallbackDrainTimeout bounds how long a half-open client may stay blocked in Read
+	// after Dest closes its write side during camouflage fallback.
+	DefaultRealityFallbackDrainTimeout = 5 * time.Second
 
 	acceptBackoffMin = 5 * time.Millisecond
 	acceptBackoffMax = time.Second
@@ -43,6 +49,12 @@ type RealityOptions struct {
 	HandshakeTimeout time.Duration
 	// MaxPendingHandshakes caps concurrent in-flight handshakes; <= 0 uses DefaultRealityMaxPendingHandshakes.
 	MaxPendingHandshakes int
+	// FallbackIdleTimeout bounds idle periods during camouflage fallback forwarding; <= 0 uses DefaultRealityFallbackIdleTimeout.
+	FallbackIdleTimeout time.Duration
+	// FallbackDrainTimeout bounds half-open client drain after Dest EOF/error; <= 0 uses DefaultRealityFallbackDrainTimeout.
+	FallbackDrainTimeout time.Duration
+	// MaxFallbackConns caps concurrent camouflage fallback relays; <= 0 uses MaxPendingHandshakes*2.
+	MaxFallbackConns int
 }
 
 // BuildRealityListener wraps `inner` with official `github.com/xtls/reality.NewListener`,
@@ -133,7 +145,16 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 	}
 
 	guard := newRealityGuardListener(inner, opts.HandshakeTimeout, opts.MaxPendingHandshakes)
-	return &realityListener{Listener: reality.NewListener(guard, rcfg)}, nil
+	if opts.FallbackIdleTimeout > 0 {
+		guard.fallbackIdleTimeout = opts.FallbackIdleTimeout
+	}
+	if opts.FallbackDrainTimeout > 0 {
+		guard.fallbackDrainTimeout = opts.FallbackDrainTimeout
+	}
+	if opts.MaxFallbackConns > 0 {
+		guard.fallbackSem = make(chan struct{}, opts.MaxFallbackConns)
+	}
+	return &realityListener{Listener: reality.NewListener(guard, rcfg), guard: guard}, nil
 }
 
 // IsTemporaryAcceptError reports whether an Accept error is transient (fd exhaustion, aborted
@@ -163,13 +184,21 @@ func IsTemporaryAcceptError(err error) bool {
 
 // realityGuardListener sits between the raw TCP listener and `reality.NewListener`. Its Accept
 // never surfaces temporary errors (they would permanently kill the REALITY listener), limits the
-// number of handshakes in flight and arms a per-connection handshake deadline.
+// number of handshakes and camouflage-fallback relays in flight, arms per-connection deadlines,
+// and closes all non-handed-off connections when the listener shuts down.
 type realityGuardListener struct {
 	net.Listener
-	timeout   time.Duration
-	sem       chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	timeout              time.Duration
+	fallbackIdleTimeout  time.Duration
+	fallbackDrainTimeout time.Duration
+	sem                  chan struct{}
+	fallbackSem          chan struct{}
+	done                 chan struct{}
+	closeOnce            sync.Once
+
+	mu      sync.Mutex
+	closed  bool
+	tracked map[*realityHandshakeConn]struct{}
 }
 
 func newRealityGuardListener(inner net.Listener, timeout time.Duration, maxPending int) *realityGuardListener {
@@ -180,10 +209,14 @@ func newRealityGuardListener(inner net.Listener, timeout time.Duration, maxPendi
 		maxPending = DefaultRealityMaxPendingHandshakes
 	}
 	return &realityGuardListener{
-		Listener: inner,
-		timeout:  timeout,
-		sem:      make(chan struct{}, maxPending),
-		done:     make(chan struct{}),
+		Listener:             inner,
+		timeout:              timeout,
+		fallbackIdleTimeout:  DefaultRealityFallbackIdleTimeout,
+		fallbackDrainTimeout: DefaultRealityFallbackDrainTimeout,
+		sem:                  make(chan struct{}, maxPending),
+		fallbackSem:          make(chan struct{}, maxPending*2),
+		done:                 make(chan struct{}),
+		tracked:              make(map[*realityHandshakeConn]struct{}),
 	}
 }
 
@@ -198,7 +231,13 @@ func (l *realityGuardListener) Accept() (net.Conn, error) {
 	for {
 		c, err := l.Listener.Accept()
 		if err == nil {
-			return newRealityHandshakeConn(c, l.timeout, l.releaseSlot), nil
+			hc := newRealityHandshakeConn(c, l.timeout, l.releaseSlot)
+			hc.guard = l
+			if !l.trackConn(hc) {
+				_ = hc.Close()
+				return nil, net.ErrClosed
+			}
+			return hc, nil
 		}
 		if l.isClosed() {
 			l.releaseSlot()
@@ -230,6 +269,56 @@ func (l *realityGuardListener) Accept() (net.Conn, error) {
 
 func (l *realityGuardListener) releaseSlot() { <-l.sem }
 
+func (l *realityGuardListener) trackConn(c *realityHandshakeConn) bool {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	l.tracked[c] = struct{}{}
+	l.mu.Unlock()
+	return true
+}
+
+func (l *realityGuardListener) untrackConn(c *realityHandshakeConn) {
+	l.mu.Lock()
+	if l.tracked != nil {
+		delete(l.tracked, c)
+	}
+	l.mu.Unlock()
+}
+
+func (l *realityGuardListener) untrackForHandoff(c *realityHandshakeConn) bool {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	if l.tracked != nil {
+		delete(l.tracked, c)
+	}
+	l.mu.Unlock()
+	return true
+}
+
+func (l *realityGuardListener) acquireFallbackSlot() bool {
+	if l.isClosed() {
+		return false
+	}
+	select {
+	case l.fallbackSem <- struct{}{}:
+		if l.isClosed() {
+			<-l.fallbackSem
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *realityGuardListener) releaseFallbackSlot() { <-l.fallbackSem }
+
 func (l *realityGuardListener) isClosed() bool {
 	select {
 	case <-l.done:
@@ -241,7 +330,23 @@ func (l *realityGuardListener) isClosed() bool {
 
 func (l *realityGuardListener) Close() error {
 	l.closeOnce.Do(func() { close(l.done) })
-	return l.Listener.Close()
+	err := l.Listener.Close()
+	l.mu.Lock()
+	l.closed = true
+	orphans := make([]*realityHandshakeConn, 0, len(l.tracked))
+	for hc := range l.tracked {
+		orphans = append(orphans, hc)
+	}
+	l.tracked = nil
+	l.mu.Unlock()
+	for _, hc := range orphans {
+		_ = hc.Close()
+	}
+	return err
+}
+
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
 }
 
 // realityHandshakeConn wraps a raw accepted conn for the duration of the REALITY handshake. It
@@ -251,9 +356,15 @@ func (l *realityGuardListener) Close() error {
 // TCP tuning, half-close and splice(2) unwrapping.
 type realityHandshakeConn struct {
 	net.Conn
-	settled atomic.Bool
-	release func()
-	timer   *time.Timer
+	guard        *realityGuardListener
+	settled      atomic.Bool
+	closed       atomic.Bool
+	fallbackHeld atomic.Bool
+	fallbackMode atomic.Int32 // 0=handshake/handed-off, 1=active fallback, 2=dest-EOF draining
+	fallbackPeer atomic.Pointer[io.Closer]
+	fallbackRL   atomic.Pointer[readDeadliner]
+	release      func()
+	timer        *time.Timer
 }
 
 func newRealityHandshakeConn(c net.Conn, timeout time.Duration, release func()) *realityHandshakeConn {
@@ -264,10 +375,39 @@ func newRealityHandshakeConn(c net.Conn, timeout time.Duration, release func()) 
 	hc.timer = time.AfterFunc(timeout+time.Second, func() {
 		if hc.settled.CompareAndSwap(false, true) {
 			hc.release()
-			_ = hc.Conn.Close()
+			hc.untrack()
+			_ = hc.Close()
 		}
 	})
 	return hc
+}
+
+func (c *realityHandshakeConn) untrack() {
+	if c.guard != nil {
+		c.guard.untrackConn(c)
+	}
+}
+
+func (c *realityHandshakeConn) idleTimeout() time.Duration {
+	if c.guard != nil && c.guard.fallbackIdleTimeout > 0 {
+		return c.guard.fallbackIdleTimeout
+	}
+	return DefaultRealityFallbackIdleTimeout
+}
+
+func (c *realityHandshakeConn) drainTimeout() time.Duration {
+	if c.guard != nil && c.guard.fallbackDrainTimeout > 0 {
+		return c.guard.fallbackDrainTimeout
+	}
+	return DefaultRealityFallbackDrainTimeout
+}
+
+func (c *realityHandshakeConn) refreshFallbackDeadline() {
+	dl := time.Now().Add(c.idleTimeout())
+	_ = c.Conn.SetDeadline(dl)
+	if rl := c.fallbackRL.Load(); rl != nil {
+		_ = (*rl).SetReadDeadline(dl)
+	}
 }
 
 // settle releases the handshake slot exactly once; it returns false if already settled.
@@ -280,10 +420,17 @@ func (c *realityHandshakeConn) settle() bool {
 	return true
 }
 
-// handoff marks a successful handshake: frees the slot and clears the handshake deadline (the
-// protocol handler installs its own deadlines). Returns false if the conn already expired/closed.
+// handoff marks a successful handshake: frees the slot, removes the conn from orphan tracking,
+// and clears the handshake deadline (the protocol handler installs its own deadlines).
+// Returns false if the conn already expired/closed or the listener has shut down.
 func (c *realityHandshakeConn) handoff() bool {
 	if !c.settle() {
+		return false
+	}
+	if c.guard != nil && !c.guard.untrackForHandoff(c) {
+		return false
+	}
+	if c.closed.Load() {
 		return false
 	}
 	_ = c.Conn.SetDeadline(time.Time{})
@@ -291,18 +438,86 @@ func (c *realityHandshakeConn) handoff() bool {
 }
 
 func (c *realityHandshakeConn) Close() error {
+	c.closed.Store(true)
 	c.settle()
+	c.untrack()
+	if c.fallbackHeld.CompareAndSwap(true, false) && c.guard != nil {
+		c.guard.releaseFallbackSlot()
+	}
+	if peer := c.fallbackPeer.Swap(nil); peer != nil {
+		_ = (*peer).Close()
+	}
 	return c.Conn.Close()
+}
+
+func (c *realityHandshakeConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 && c.fallbackMode.Load() == 1 && !c.closed.Load() {
+		c.refreshFallbackDeadline()
+	}
+	return n, err
+}
+
+type fallbackActivityReader struct {
+	r  io.Reader
+	hc *realityHandshakeConn
+}
+
+func (fr *fallbackActivityReader) Read(p []byte) (int, error) {
+	n, err := fr.r.Read(p)
+	if n > 0 && !fr.hc.closed.Load() {
+		fr.hc.refreshFallbackDeadline()
+	}
+	return n, err
 }
 
 // ReadFrom is only reached when REALITY switches an unauthenticated client to bidirectional
 // camouflage forwarding (`io.Copy(underlying, target)`); the handshake path writes through Write.
-// Such probes must look like the real Dest site, so the handshake deadline is lifted for them.
+// Active camouflage transfers refresh a rolling idle deadline, bounded by fallbackSem, and when
+// ReadFrom returns (Dest sent FIN/error) a short read deadline unwinds half-open clients promptly.
 func (c *realityHandshakeConn) ReadFrom(r io.Reader) (int64, error) {
-	if c.settle() {
-		_ = c.Conn.SetDeadline(time.Time{})
+	c.settle()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
 	}
-	return io.Copy(c.Conn, r)
+	if c.guard != nil {
+		if !c.guard.acquireFallbackSlot() {
+			_ = c.Close()
+			return 0, net.ErrClosed
+		}
+		c.fallbackHeld.Store(true)
+		if c.closed.Load() {
+			if c.fallbackHeld.CompareAndSwap(true, false) {
+				c.guard.releaseFallbackSlot()
+			}
+			return 0, net.ErrClosed
+		}
+	}
+	if cl, ok := r.(io.Closer); ok {
+		c.fallbackPeer.Store(&cl)
+		if c.closed.Load() {
+			_ = cl.Close()
+			return 0, net.ErrClosed
+		}
+	}
+	if rd, ok := r.(readDeadliner); ok {
+		c.fallbackRL.Store(&rd)
+	}
+
+	c.fallbackMode.Store(1)
+	c.refreshFallbackDeadline()
+	defer func() {
+		c.fallbackMode.Store(2)
+		c.fallbackRL.Store(nil)
+		if !c.closed.Load() {
+			_ = c.Conn.SetReadDeadline(time.Now().Add(c.drainTimeout()))
+		}
+	}()
+
+	return io.Copy(c.Conn, &fallbackActivityReader{
+		r:  r,
+		hc: c,
+	})
 }
 
 func (c *realityHandshakeConn) CloseWrite() error {
@@ -328,7 +543,7 @@ func (c *realityHandshakeConn) RawWriteConn() net.Conn { return c.Conn }
 
 // UnwrapTCP exposes the raw *net.TCPConn for splice(2) once the handshake has settled.
 func (c *realityHandshakeConn) UnwrapTCP() (*net.TCPConn, bool) {
-	if !c.settled.Load() {
+	if !c.settled.Load() || c.fallbackMode.Load() != 0 {
 		return nil, false
 	}
 	if tc, ok := c.Conn.(*net.TCPConn); ok {
@@ -343,6 +558,7 @@ func (c *realityHandshakeConn) UnwrapTCP() (*net.TCPConn, bool) {
 // realityListener wraps the `reality.NewListener` result and settles each completed handshake.
 type realityListener struct {
 	net.Listener
+	guard *realityGuardListener
 }
 
 func (l *realityListener) Accept() (net.Conn, error) {
@@ -353,13 +569,21 @@ func (l *realityListener) Accept() (net.Conn, error) {
 		}
 		if nc, ok := c.(interface{ NetConn() net.Conn }); ok {
 			if hc, ok := nc.NetConn().(*realityHandshakeConn); ok && !hc.handoff() {
-				// Handshake finished just as its deadline expired; the conn is already closed.
+				// Handshake finished just as its deadline expired or listener closed; conn is closed.
 				_ = c.Close()
 				continue
 			}
 		}
 		return c, nil
 	}
+}
+
+func (l *realityListener) Close() error {
+	err := l.Listener.Close()
+	if l.guard != nil {
+		_ = l.guard.Close()
+	}
+	return err
 }
 
 func decodeRealityPrivateKey(s string) ([]byte, error) {
