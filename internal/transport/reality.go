@@ -126,24 +126,6 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 		}
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   8 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-
-	rcfg := &reality.Config{
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, address)
-		},
-		Type:        "tcp",
-		Dest:        dest,
-		Xver:        0,
-		ServerNames: serverNames,
-		PrivateKey:  privKey,
-		ShortIds:    shortIDs,
-		MaxTimeDiff: 2 * time.Minute,
-	}
-
 	guard := newRealityGuardListener(inner, opts.HandshakeTimeout, opts.MaxPendingHandshakes)
 	if opts.FallbackIdleTimeout > 0 {
 		guard.fallbackIdleTimeout = opts.FallbackIdleTimeout
@@ -154,6 +136,41 @@ func BuildRealityListener(inner net.Listener, opts RealityOptions) (net.Listener
 	if opts.MaxFallbackConns > 0 {
 		guard.fallbackSem = make(chan struct{}, opts.MaxFallbackConns)
 	}
+
+	dialer := &net.Dialer{
+		KeepAlive: 30 * time.Second,
+	}
+
+	rcfg := &reality.Config{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if guard.isClosed() {
+				return nil, net.ErrClosed
+			}
+			dialCtx, cancel := context.WithTimeout(ctx, guard.timeout)
+			defer cancel()
+			stopCancel := context.AfterFunc(guard.doneCtx, cancel)
+			defer stopCancel()
+
+			c, err := dialer.DialContext(dialCtx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			tc, ok := newRealityTargetConn(c, guard)
+			if !ok {
+				return nil, net.ErrClosed
+			}
+			return tc, nil
+		},
+		Type:                   "tcp",
+		Dest:                   dest,
+		Xver:                   0,
+		ServerNames:            serverNames,
+		PrivateKey:             privKey,
+		ShortIds:               shortIDs,
+		MaxTimeDiff:            2 * time.Minute,
+		SessionTicketsDisabled: true,
+	}
+
 	return &realityListener{Listener: reality.NewListener(guard, rcfg), guard: guard}, nil
 }
 
@@ -194,11 +211,14 @@ type realityGuardListener struct {
 	sem                  chan struct{}
 	fallbackSem          chan struct{}
 	done                 chan struct{}
+	doneCtx              context.Context
+	doneCancel           context.CancelFunc
 	closeOnce            sync.Once
 
-	mu      sync.Mutex
-	closed  bool
-	tracked map[*realityHandshakeConn]struct{}
+	mu             sync.Mutex
+	closed         bool
+	tracked        map[*realityHandshakeConn]struct{}
+	trackedTargets map[*realityTargetConn]struct{}
 }
 
 func newRealityGuardListener(inner net.Listener, timeout time.Duration, maxPending int) *realityGuardListener {
@@ -208,6 +228,7 @@ func newRealityGuardListener(inner net.Listener, timeout time.Duration, maxPendi
 	if maxPending <= 0 {
 		maxPending = DefaultRealityMaxPendingHandshakes
 	}
+	doneCtx, doneCancel := context.WithCancel(context.Background())
 	return &realityGuardListener{
 		Listener:             inner,
 		timeout:              timeout,
@@ -216,7 +237,10 @@ func newRealityGuardListener(inner net.Listener, timeout time.Duration, maxPendi
 		sem:                  make(chan struct{}, maxPending),
 		fallbackSem:          make(chan struct{}, maxPending*2),
 		done:                 make(chan struct{}),
+		doneCtx:              doneCtx,
+		doneCancel:           doneCancel,
 		tracked:              make(map[*realityHandshakeConn]struct{}),
+		trackedTargets:       make(map[*realityTargetConn]struct{}),
 	}
 }
 
@@ -231,11 +255,13 @@ func (l *realityGuardListener) Accept() (net.Conn, error) {
 	for {
 		c, err := l.Listener.Accept()
 		if err == nil {
-			hc := newRealityHandshakeConn(c, l.timeout, l.releaseSlot)
-			hc.guard = l
+			hc := newRealityHandshakeConn(c, l.timeout, l.releaseSlot, l)
 			if !l.trackConn(hc) {
 				_ = hc.Close()
 				return nil, net.ErrClosed
+			}
+			if hc.closed.Load() {
+				l.untrackConn(hc)
 			}
 			return hc, nil
 		}
@@ -328,8 +354,35 @@ func (l *realityGuardListener) isClosed() bool {
 	}
 }
 
+func (l *realityGuardListener) trackTarget(tc *realityTargetConn) bool {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	if l.trackedTargets == nil {
+		l.trackedTargets = make(map[*realityTargetConn]struct{})
+	}
+	l.trackedTargets[tc] = struct{}{}
+	l.mu.Unlock()
+	return true
+}
+
+func (l *realityGuardListener) untrackTarget(tc *realityTargetConn) {
+	l.mu.Lock()
+	if l.trackedTargets != nil {
+		delete(l.trackedTargets, tc)
+	}
+	l.mu.Unlock()
+}
+
 func (l *realityGuardListener) Close() error {
-	l.closeOnce.Do(func() { close(l.done) })
+	l.closeOnce.Do(func() {
+		close(l.done)
+		if l.doneCancel != nil {
+			l.doneCancel()
+		}
+	})
 	err := l.Listener.Close()
 	l.mu.Lock()
 	l.closed = true
@@ -338,15 +391,60 @@ func (l *realityGuardListener) Close() error {
 		orphans = append(orphans, hc)
 	}
 	l.tracked = nil
+	targets := make([]*realityTargetConn, 0, len(l.trackedTargets))
+	for tc := range l.trackedTargets {
+		targets = append(targets, tc)
+	}
+	l.trackedTargets = nil
 	l.mu.Unlock()
 	for _, hc := range orphans {
 		_ = hc.Close()
 	}
+	for _, tc := range targets {
+		_ = tc.Close()
+	}
 	return err
 }
 
-type readDeadliner interface {
-	SetReadDeadline(time.Time) error
+// realityTargetConn wraps a dialed camouflage `Dest` socket so pre-ReadFrom stalls expire on
+// `guard.timeout` and `guard.Close()` immediately tears down in-flight `Dest` sockets.
+type realityTargetConn struct {
+	net.Conn
+	guard     *realityGuardListener
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newRealityTargetConn(c net.Conn, guard *realityGuardListener) (*realityTargetConn, bool) {
+	tc := &realityTargetConn{Conn: c, guard: guard}
+	_ = c.SetDeadline(time.Now().Add(guard.timeout))
+	if !guard.trackTarget(tc) {
+		_ = c.Close()
+		return nil, false
+	}
+	return tc, true
+}
+
+func (tc *realityTargetConn) Close() error {
+	tc.closeOnce.Do(func() {
+		if tc.guard != nil {
+			tc.guard.untrackTarget(tc)
+		}
+		tc.closeErr = tc.Conn.Close()
+	})
+	return tc.closeErr
+}
+
+func (tc *realityTargetConn) CloseWrite() error {
+	if cw, ok := tc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("half-close unsupported")
+}
+
+type connDeadliner interface {
+	SetDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
 }
 
 // realityHandshakeConn wraps a raw accepted conn for the duration of the REALITY handshake. It
@@ -362,20 +460,23 @@ type realityHandshakeConn struct {
 	fallbackHeld atomic.Bool
 	fallbackMode atomic.Int32 // 0=handshake/handed-off, 1=active fallback, 2=dest-EOF draining
 	fallbackPeer atomic.Pointer[io.Closer]
-	fallbackRL   atomic.Pointer[readDeadliner]
+	fallbackDL   atomic.Pointer[connDeadliner]
 	release      func()
 	timer        *time.Timer
 }
 
-func newRealityHandshakeConn(c net.Conn, timeout time.Duration, release func()) *realityHandshakeConn {
-	hc := &realityHandshakeConn{Conn: c, release: release}
+func newRealityHandshakeConn(c net.Conn, timeout time.Duration, release func(), guards ...*realityGuardListener) *realityHandshakeConn {
+	var guard *realityGuardListener
+	if len(guards) > 0 {
+		guard = guards[0]
+	}
+	hc := &realityHandshakeConn{Conn: c, guard: guard, release: release}
 	_ = c.SetDeadline(time.Now().Add(timeout))
 	// Backstop: the deadline unblocks I/O, but the handshake goroutine may be blocked elsewhere
 	// (e.g. waiting for the Dest dial); forcibly close and free the slot shortly after expiry.
 	hc.timer = time.AfterFunc(timeout+time.Second, func() {
 		if hc.settled.CompareAndSwap(false, true) {
 			hc.release()
-			hc.untrack()
 			_ = hc.Close()
 		}
 	})
@@ -405,8 +506,8 @@ func (c *realityHandshakeConn) drainTimeout() time.Duration {
 func (c *realityHandshakeConn) refreshFallbackDeadline() {
 	dl := time.Now().Add(c.idleTimeout())
 	_ = c.Conn.SetDeadline(dl)
-	if rl := c.fallbackRL.Load(); rl != nil {
-		_ = (*rl).SetReadDeadline(dl)
+	if dlConn := c.fallbackDL.Load(); dlConn != nil {
+		_ = (*dlConn).SetDeadline(dl)
 	}
 }
 
@@ -478,10 +579,16 @@ func (fr *fallbackActivityReader) Read(p []byte) (int, error) {
 func (c *realityHandshakeConn) ReadFrom(r io.Reader) (int64, error) {
 	c.settle()
 	if c.closed.Load() {
+		if cl, ok := r.(io.Closer); ok {
+			_ = cl.Close()
+		}
 		return 0, net.ErrClosed
 	}
 	if c.guard != nil {
 		if !c.guard.acquireFallbackSlot() {
+			if cl, ok := r.(io.Closer); ok {
+				_ = cl.Close()
+			}
 			_ = c.Close()
 			return 0, net.ErrClosed
 		}
@@ -489,6 +596,9 @@ func (c *realityHandshakeConn) ReadFrom(r io.Reader) (int64, error) {
 		if c.closed.Load() {
 			if c.fallbackHeld.CompareAndSwap(true, false) {
 				c.guard.releaseFallbackSlot()
+			}
+			if cl, ok := r.(io.Closer); ok {
+				_ = cl.Close()
 			}
 			return 0, net.ErrClosed
 		}
@@ -500,17 +610,23 @@ func (c *realityHandshakeConn) ReadFrom(r io.Reader) (int64, error) {
 			return 0, net.ErrClosed
 		}
 	}
-	if rd, ok := r.(readDeadliner); ok {
-		c.fallbackRL.Store(&rd)
+	var targetDL connDeadliner
+	if td, ok := r.(connDeadliner); ok {
+		targetDL = td
+		c.fallbackDL.Store(&td)
 	}
 
 	c.fallbackMode.Store(1)
 	c.refreshFallbackDeadline()
 	defer func() {
 		c.fallbackMode.Store(2)
-		c.fallbackRL.Store(nil)
+		c.fallbackDL.Store(nil)
 		if !c.closed.Load() {
-			_ = c.Conn.SetReadDeadline(time.Now().Add(c.drainTimeout()))
+			drainDL := time.Now().Add(c.drainTimeout())
+			_ = c.Conn.SetReadDeadline(drainDL)
+			if targetDL != nil {
+				_ = targetDL.SetWriteDeadline(drainDL)
+			}
 		}
 	}()
 

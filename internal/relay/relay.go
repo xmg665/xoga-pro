@@ -35,10 +35,15 @@ func PipeBidirectional(
 	relayCtx, cancelRelay := context.WithCancel(context.Background())
 	defer cancelRelay()
 
+	var abortUpload atomic.Bool
+	var abortDownload atomic.Bool
+
 	if user != nil {
 		if dc := user.DisabledDone(); dc != nil {
 			select {
 			case <-dc:
+				abortUpload.Store(true)
+				abortDownload.Store(true)
 				cancelRelay()
 				_ = clientConn.Close()
 				_ = remoteConn.Close()
@@ -47,7 +52,11 @@ func PipeBidirectional(
 				go func() {
 					select {
 					case <-dc:
+						abortUpload.Store(true)
+						abortDownload.Store(true)
 						cancelRelay()
+						_ = clientConn.Close()
+						_ = remoteConn.Close()
 					case <-relayCtx.Done():
 					}
 				}()
@@ -82,8 +91,6 @@ func PipeBidirectional(
 	}
 
 	uploadDone := make(chan struct{})
-	var abortUpload atomic.Bool
-	var abortDownload atomic.Bool
 	var uploadPeerDone atomic.Bool
 	var downloadPeerDone atomic.Bool
 	var connClosed atomic.Bool
