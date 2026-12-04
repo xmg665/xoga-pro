@@ -83,12 +83,13 @@ func (s *Server) handleAnyTLS(conn net.Conn) {
 	defer user.ReleaseMuxSession(sessConnID)
 
 	sess := &anytlsSession{
-		srv:     s,
-		conn:    conn,
-		user:    user,
-		ctrlCh:  make(chan anytlsCtrlFrame, 64),
-		doneCh:  make(chan struct{}),
-		streams: make(map[uint32]*anytlsStream),
+		srv:         s,
+		conn:        conn,
+		user:        user,
+		ctrlCh:      make(chan anytlsCtrlFrame, 64),
+		doneCh:      make(chan struct{}),
+		streams:     make(map[uint32]*anytlsStream),
+		liveStreams: make(map[*anytlsStream]struct{}),
 	}
 	sess.lastActive.Store(time.Now().UnixNano())
 	if scheme := strings.TrimSpace(s.spec.AnyTLSPaddingScheme); scheme != "" {
@@ -245,8 +246,9 @@ type anytlsSession struct {
 
 	writeMu sync.Mutex
 
-	streamsMu sync.RWMutex
-	streams   map[uint32]*anytlsStream
+	streamsMu   sync.RWMutex
+	streams     map[uint32]*anytlsStream
+	liveStreams map[*anytlsStream]struct{}
 
 	// Receive-side backpressure state (see anytlsStream.pushRx).
 	rxBuffered atomic.Int64                 // bytes buffered across all streams, not yet Read
@@ -355,11 +357,15 @@ func (s *anytlsSession) openStream(id uint32) (*anytlsStream, error) {
 	if _, dup := s.streams[id]; dup {
 		return nil, errAnyTLSDupStream
 	}
-	if len(s.streams) >= anytlsMaxStreams {
+	if len(s.streams) >= anytlsMaxStreams || len(s.liveStreams) >= anytlsMaxStreams {
 		return nil, errAnyTLSTooManyStreams
 	}
 	st := newAnyTLSStream(s, id)
 	s.streams[id] = st
+	if s.liveStreams == nil {
+		s.liveStreams = make(map[*anytlsStream]struct{})
+	}
+	s.liveStreams[st] = struct{}{}
 	return st, nil
 }
 
@@ -395,6 +401,7 @@ func (s *anytlsSession) removeStream(st *anytlsStream) {
 	if s.streams[st.id] == st {
 		delete(s.streams, st.id)
 	}
+	delete(s.liveStreams, st)
 	s.streamsMu.Unlock()
 }
 
@@ -414,11 +421,19 @@ func (s *anytlsSession) closeAllStreams() {
 		close(s.doneCh)
 	})
 	s.streamsMu.Lock()
-	list := make([]*anytlsStream, 0, len(s.streams))
-	for _, st := range s.streams {
+	list := make([]*anytlsStream, 0, len(s.liveStreams)+len(s.streams))
+	seen := make(map[*anytlsStream]struct{}, len(s.liveStreams)+len(s.streams))
+	for st := range s.liveStreams {
+		seen[st] = struct{}{}
 		list = append(list, st)
 	}
+	for _, st := range s.streams {
+		if _, ok := seen[st]; !ok {
+			list = append(list, st)
+		}
+	}
 	s.streams = make(map[uint32]*anytlsStream)
+	s.liveStreams = make(map[*anytlsStream]struct{})
 	s.streamsMu.Unlock()
 
 	for _, st := range list {
@@ -901,6 +916,7 @@ type anytlsStream struct {
 	rxMu       sync.Mutex
 	rxCond     *sync.Cond
 	rxBuf      bytes.Buffer
+	rxDrainSeq atomic.Uint64
 	peerEOF    bool
 	localClose bool
 	readTimer  *time.Timer
@@ -948,7 +964,7 @@ func (s *anytlsStream) pushRx(data []byte) {
 	sess.rxWaiter.Store(s)
 	defer sess.rxWaiter.CompareAndSwap(s, nil)
 
-	lastSeq := sess.rxDrainSeq.Load()
+	lastSeq := s.rxDrainSeq.Load()
 	stallDeadline := time.Now().Add(anytlsRxStallTimeout)
 
 	s.rxMu.Lock()
@@ -973,11 +989,15 @@ func (s *anytlsStream) pushRx(data []byte) {
 			break
 		}
 		now := time.Now()
-		if seq := sess.rxDrainSeq.Load(); seq != lastSeq {
+		overStreamCap := s.rxBuf.Len()+n > anytlsStreamRxCap
+		if seq := s.rxDrainSeq.Load(); seq != lastSeq {
 			lastSeq = seq
-			stallDeadline = now.Add(anytlsRxStallTimeout)
-		} else if !now.Before(stallDeadline) {
-			if s.rxBuf.Len()+n > anytlsStreamRxCap {
+			if overStreamCap {
+				stallDeadline = now.Add(anytlsRxStallTimeout)
+			}
+		}
+		if !now.Before(stallDeadline) {
+			if overStreamCap {
 				killSelf = true
 				break
 			}
@@ -1032,8 +1052,8 @@ func (s *anytlsSession) evictLargestStreamsFor(target *anytlsStream, need int) (
 		return false
 	}
 	s.streamsMu.RLock()
-	list := make([]*anytlsStream, 0, len(s.streams))
-	for _, st := range s.streams {
+	list := make([]*anytlsStream, 0, len(s.liveStreams))
+	for st := range s.liveStreams {
 		list = append(list, st)
 	}
 	s.streamsMu.RUnlock()
@@ -1045,14 +1065,17 @@ func (s *anytlsSession) evictLargestStreamsFor(target *anytlsStream, need int) (
 	cands := make([]cand, 0, len(list))
 	targetBuf := 0
 	targetSeen := false
+	targetClosed := false
 	for _, st := range list {
 		st.rxMu.Lock()
-		closed := st.localClose || st.peerEOF
+		closed := st.localClose
+		peerEOF := st.peerEOF
 		l := st.rxBuf.Len()
 		st.rxMu.Unlock()
 		if st == target {
 			targetSeen = true
 			targetBuf = l
+			targetClosed = closed || peerEOF
 		}
 		if !closed && l > 0 {
 			cands = append(cands, cand{st: st, buf: l})
@@ -1060,8 +1083,12 @@ func (s *anytlsSession) evictLargestStreamsFor(target *anytlsStream, need int) (
 	}
 	if !targetSeen {
 		target.rxMu.Lock()
+		targetClosed = target.localClose || target.peerEOF
 		targetBuf = target.rxBuf.Len()
 		target.rxMu.Unlock()
+	}
+	if targetClosed {
+		return false
 	}
 	if targetBuf+need > anytlsStreamRxCap {
 		target.abortOnStall()
@@ -1159,6 +1186,7 @@ func (s *anytlsStream) Read(p []byte) (int, error) {
 	n, err := s.rxBuf.Read(p)
 	if n > 0 {
 		s.sess.rxBuffered.Add(-int64(n))
+		s.rxDrainSeq.Add(1)
 		s.sess.rxDrainSeq.Add(1)
 		s.rxCond.Broadcast() // wake a pushRx blocked on this stream's cap
 	}

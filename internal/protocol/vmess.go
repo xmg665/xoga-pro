@@ -266,9 +266,14 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 	// Bitset tracking tested user indices (up to 16,384 users in 2 KiB on short-lived handshake stack)
 	// so fallback scan never double-decrypts candidates already checked via ipHints or hotRing.
 	var tested [256]uint64
+	testedCount := 0
 	markTested := func(uIdx int) {
 		if uIdx >= 0 && uIdx < 256*64 {
-			tested[uIdx>>6] |= uint64(1) << (uint(uIdx) & 63)
+			mask := uint64(1) << (uint(uIdx) & 63)
+			if tested[uIdx>>6]&mask == 0 {
+				tested[uIdx>>6] |= mask
+				testedCount++
+			}
 		}
 	}
 	wasTested := func(uIdx int) bool {
@@ -279,6 +284,7 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 	}
 
 	var matched *VMessUserEntry
+	needFailRecord := false
 	// 1. O(1) lock-free IP->User hint fast path (1 AES block decrypt when client IP is distinct)
 	if h, ok := s.ipHints.Lookup(clientIP); ok && h < len(blocks) {
 		markTested(h)
@@ -307,15 +313,38 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 	}
 	// 3. Full fallback scan over compact cipher.Block slice only when a cold user connects
 	if matched == nil {
-		for i, blk := range blocks {
-			if wasTested(i) {
-				continue
-			}
-			if checkVMessBlock(blk, authSlice, scratch, minTS) {
-				matched = &idx.VMessUsers[i]
-				s.ipHints.Store(clientIP, i)
-				s.hotRing.Promote(i)
-				break
+		maxCold := len(blocks) - testedCount
+		if maxCold > 0 {
+			if len(idx.VMessUsers) <= 256 {
+				for i, blk := range blocks {
+					if wasTested(i) {
+						continue
+					}
+					if checkVMessBlock(blk, authSlice, scratch, minTS) {
+						matched = &idx.VMessUsers[i]
+						s.ipHints.Store(clientIP, i)
+						s.hotRing.Promote(i)
+						break
+					}
+				}
+			} else if vmessScan.begin(clientIP, maxCold) {
+				coldTried := 0
+				for i, blk := range blocks {
+					if wasTested(i) {
+						continue
+					}
+					coldTried++
+					if checkVMessBlock(blk, authSlice, scratch, minTS) {
+						matched = &idx.VMessUsers[i]
+						s.ipHints.Store(clientIP, i)
+						s.hotRing.Promote(i)
+						break
+					}
+				}
+				vmessScan.charge(coldTried, maxCold)
+				if matched == nil && coldTried > 0 {
+					needFailRecord = true
+				}
 			}
 		}
 	}
@@ -332,14 +361,21 @@ func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEnt
 		}
 	}
 	if matched == nil && len(s.cfg.VMessLegacyUsers) != 0 {
-		if user, hdr, err := s.readLegacyVMessHeader(idx, br, authID); user != nil {
+		user, hdr, ranUnmatched, err := s.scanLegacyVMessHeader(idx, br, authID, clientIP, false)
+		if user != nil {
 			if err != nil {
 				return nil, nil, "", 0, 0, fmt.Sprintf("legacy_header user=%d err=%v", user.User.ID, err)
 			}
 			return s.finishVMessHandshake(conn, br, user, hdr, true)
 		}
+		if ranUnmatched {
+			needFailRecord = true
+		}
 	}
 	if matched == nil {
+		if needFailRecord {
+			vmessScan.recordFailure(clientIP)
+		}
 		kind, uid, skew := diagnoseUnmatchedVMess(idx, authID)
 		if uid != 0 {
 			return nil, nil, "", 0, 0, "auth_no_user_match diag=" + kind + " user=" + strconv.Itoa(uid) + " skew=" + strconv.FormatInt(skew, 10)

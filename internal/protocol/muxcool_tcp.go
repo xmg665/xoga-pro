@@ -247,6 +247,12 @@ func (m *muxTCPSubSession) dequeue() ([]byte, bool) {
 	return b, ok
 }
 
+// fitsSelf reports whether n more bytes fit within m's own per-stream byte and frame caps.
+func (m *muxTCPSubSession) fitsSelf(n int) bool {
+	q := m.queued.Load()
+	return (q == 0 || q+int64(n) <= m.maxBytes) && len(m.txCh) < cap(m.txCh)
+}
+
 func (m *muxTCPSubSession) enqueue(data []byte) bool {
 	if len(data) == 0 || m.aborted.Load() {
 		return false
@@ -283,6 +289,10 @@ func (m *muxTCPSubSession) enqueue(data []byte) bool {
 				}
 			}
 		}
+		var waitConnSpace chan struct{}
+		if m.fitsSelf(len(cp)) {
+			waitConnSpace = connSpace
+		}
 		m.txMu.Unlock()
 
 		// Backpressure: wait for the upload writer to drain. Sends only ever happen under txMu
@@ -292,14 +302,24 @@ func (m *muxTCPSubSession) enqueue(data []byte) bool {
 		}
 		select {
 		case <-m.space:
-		case <-connSpace:
+			// Drain progress on m itself: restart the stall window (reusing the timer).
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(muxEnqueueStall)
+		case <-waitConnSpace:
+			// Sibling drained connection budget: retry reserve without resetting timer so
+			// trickle drains (< len(cp)) cannot postpone evictLargestFor forever.
 		case <-m.txDone:
 			return false
 		case <-timer.C:
 			// If this sub-stream fits within its own byte and frame caps, it is stalled on the
 			// shared connection budget: evict the largest queued sub-stream(s) so wedged siblings
 			// cannot starve healthy sub-streams.
-			if m.budget != nil && m.queued.Load()+int64(len(cp)) <= m.maxBytes && len(m.txCh) < cap(m.txCh) {
+			if m.budget != nil && m.fitsSelf(len(cp)) {
 				if !m.budget.evictLargestFor(m, len(cp)) {
 					timer.Reset(muxEnqueueStall)
 					continue
@@ -310,14 +330,6 @@ func (m *muxTCPSubSession) enqueue(data []byte) bool {
 			m.abortWithError()
 			return false
 		}
-		// Drain progress observed: restart the stall window (reusing the timer).
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(muxEnqueueStall)
 	}
 }
 
@@ -540,12 +552,18 @@ func (s *Server) runMuxTCPSubSession(
 		}
 		_ = remoteConn.SetReadDeadline(time.Now().Add(idleDur))
 		n, rerr := remoteConn.Read(fbuf[8 : 8+maxMuxChunk])
-		if n > 0 {
+		if n > 0 && !sub.aborted.Load() {
 			touch()
 			if ul := user.EffectiveLimiter(); ul != nil {
 				ul.Wait(n)
 			}
 			s.tracker.NodeLimiter.Wait(n)
+			if sub.aborted.Load() {
+				if sub.internalErr.Load() {
+					sub.sendEndFrame(sid, true, writeFrame)
+				}
+				return
+			}
 			user.AddDownload(int64(n))
 
 			frame := encodeMuxTCPReplyData(fbuf, sid, fbuf[8:8+n])
@@ -559,8 +577,13 @@ func (s *Server) runMuxTCPSubSession(
 				time.Since(time.Unix(0, lastActive.Load())) < idleDur {
 				continue
 			}
-			isErr := (rerr != io.EOF && !sub.aborted.Load()) || sub.internalErr.Load()
-			sub.sendEndFrame(sid, isErr, writeFrame)
+			if sub.aborted.Load() {
+				if sub.internalErr.Load() {
+					sub.sendEndFrame(sid, true, writeFrame)
+				}
+				return
+			}
+			sub.sendEndFrame(sid, rerr != io.EOF || sub.internalErr.Load(), writeFrame)
 			return
 		}
 	}
