@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -312,5 +313,135 @@ func TestR2PlaintextHTTPWebAPIWarningOnce(t *testing.T) {
 	}
 	if !strings.Contains(msgs[0], "panel.example.com:8080") {
 		t.Fatalf("expected host in warning message, got %q", msgs[0])
+	}
+}
+
+func TestR3ClampHugeSyncIntervalsNoOverflowOrTickerPanic(t *testing.T) {
+	overflowCandidates := []int{
+		maxSyncIntervalSeconds + 1,
+		1_000_000,
+		int(math.MaxInt64/int64(time.Second)) + 1, // 9,223,372,037s * time.Second wraps negative in int64!
+		math.MaxInt,
+	}
+
+	for _, huge := range overflowCandidates {
+		// 1. Huge config check_interval / submit_interval
+		cfg := config.Default()
+		cfg.CheckInterval = huge
+		cfg.SubmitInterval = huge
+		cfg.CheckIntervalExplicit = true
+		cfg.SubmitIntervalExplicit = true
+
+		wCfg := &nodeWorker{nodeID: 1, cfg: cfg}
+		pullDur := wCfg.effectivePullDuration()
+		pushDur := wCfg.effectivePushDuration()
+		want := time.Duration(maxSyncIntervalSeconds) * time.Second
+		if pullDur != want || pullDur <= 0 {
+			t.Fatalf("huge CheckInterval=%d: got pullDur=%v, want %v", huge, pullDur, want)
+		}
+		if pushDur != want || pushDur <= 0 {
+			t.Fatalf("huge SubmitInterval=%d: got pushDur=%v, want %v", huge, pushDur, want)
+		}
+		tk := time.NewTicker(pullDur)
+		tk.Reset(pushDur)
+		tk.Stop()
+
+		// 2. Huge panel pull_interval / push_interval
+		cfgDyn := config.Default()
+		wPanel := &nodeWorker{
+			nodeID: 2,
+			cfg:    cfgDyn,
+			curSpec: &panel.NodeSpec{
+				PullInterval: huge,
+				PushInterval: huge,
+			},
+		}
+		if got := wPanel.effectivePullDuration(); got != want || got <= 0 {
+			t.Fatalf("huge panel PullInterval=%d: got %v, want %v", huge, got, want)
+		}
+		if got := wPanel.effectivePushDuration(); got != want || got <= 0 {
+			t.Fatalf("huge panel PushInterval=%d: got %v, want %v", huge, got, want)
+		}
+	}
+
+	// 3. Live runLoop runtime update to int64-overflowing panel intervals must clamp cleanly without Ticker.Reset panic.
+	port := freeLocalPort(t)
+	cfg := config.Default()
+	cfg.NodeID = 703
+	cfg.ForceCloseSSL = true
+
+	wrapNegSec := int(math.MaxInt64/int64(time.Second)) + 1
+	cli := &fakePanelClient{
+		spec: &panel.NodeSpec{
+			Protocol:       "vless",
+			ListenIP:       "127.0.0.1",
+			ServerPort:     port,
+			Network:        "tcp",
+			PullInterval:   10,
+			PushInterval:   10,
+			ConfigChecksum: "init",
+		},
+		users: []stats.SyncUserSpec{{ID: 1, UUIDOrPass: "b831381d-6324-4d53-ad4f-8cda48b30811"}},
+	}
+
+	w := &nodeWorker{
+		nodeID:       703,
+		cfg:          cfg,
+		client:       cli,
+		tracker:      stats.NewTracker(cfg),
+		dnsRes:       dns.NewResolver("", "", nil, "ipv4_only"),
+		baseACL:      acl.NewEngine(false, "", "", "", nil),
+		aclPool:      newSharedACLPool(),
+		intervalUnit: 2 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sem := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.runLoop(ctx, sem)
+	}()
+
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+		if cli.fetchConfigCalls.Load() >= 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cli.mu.Lock()
+	cli.spec = &panel.NodeSpec{
+		Protocol:       "vless",
+		ListenIP:       "127.0.0.1",
+		ServerPort:     port,
+		Network:        "tcp",
+		PullInterval:   wrapNegSec,
+		PushInterval:   math.MaxInt,
+		ConfigChecksum: "huge-overflow",
+	}
+	cli.mu.Unlock()
+
+	for dl := time.Now().Add(2 * time.Second); time.Now().Before(dl); {
+		if cli.fetchConfigCalls.Load() >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runLoop hung after clamping huge panel intervals")
+	}
+
+	wantClamped := time.Duration(maxSyncIntervalSeconds) * (2 * time.Millisecond)
+	if got := w.effectivePullDuration(); got != wantClamped {
+		t.Fatalf("expected clamped pull duration %v, got %v", wantClamped, got)
+	}
+	if got := w.effectivePushDuration(); got != wantClamped {
+		t.Fatalf("expected clamped push duration %v, got %v", wantClamped, got)
 	}
 }

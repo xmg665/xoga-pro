@@ -1108,12 +1108,22 @@ func redactOutboundRef(raw string) string {
 	if authEnd < 0 {
 		authEnd = len(rest)
 	}
-	if at := strings.LastIndexByte(rest[:authEnd], '@'); at >= 0 {
+	authPart := rest[:authEnd]
+	q := strings.IndexByte(rest, '?')
+	preQuery := rest
+	if q >= 0 {
+		preQuery = rest[:q]
+	}
+	if at := strings.LastIndexByte(authPart, '@'); at >= 0 {
 		rest = "REDACTED@" + rest[at+1:]
-	} else if prefix != "" && authEnd > 0 && !strings.ContainsAny(rest[:authEnd], ".:[") {
+	} else if prefix != "" && ((authEnd > 0 && !strings.ContainsAny(authPart, ".:[")) || (authEnd == 0 && strings.Trim(preQuery, "/") != "" && !strings.ContainsAny(preQuery, ".:[@"))) {
 		// Opaque base64 share links (e.g. `ss://BASE64`, `ss://BASE64#Remark`, `vmess://BASE64?...`)
-		// embed credentials in the authority/host part.
-		rest = "REDACTED" + rest[authEnd:]
+		// embed credentials in the payload and may contain `/` when standard Base64 is used.
+		if q >= 0 {
+			rest = "REDACTED" + rest[q:]
+		} else {
+			rest = "REDACTED"
+		}
 	}
 	return prefix + rest
 }
