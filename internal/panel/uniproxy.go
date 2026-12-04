@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xmg665/xoga/internal/acl"
 	"github.com/xmg665/xoga/internal/config"
@@ -62,12 +63,16 @@ var ErrDeliveryUnknown = errors.New("panel request sent but outcome unknown")
 // so it is always safe to retry.
 var ErrNotDelivered = errors.New("panel request not delivered")
 
-// postRedirectSafeClient returns a shallow copy of base that refuses redirects which would change the
-// request method (Go rewrites POST into a body-less GET on 301/302/303), so a moved push endpoint fails
-// loudly instead of silently "succeeding" with the traffic report dropped.
+// postRedirectSafeClient returns a shallow copy of base enforcing panelCheckRedirect (same host, same
+// effective port or default http:80->https:443 upgrade, no downgrade, max 5 hops, stripped Referer)
+// while also refusing method-changing redirects (301/302/303 rewrite POST into a body-less GET).
 func postRedirectSafeClient(base *http.Client) *http.Client {
+	return postRedirectSafeClientTracked(base, nil)
+}
+
+func postRedirectSafeClientTracked(base *http.Client, onFollow func()) *http.Client {
 	if base == nil {
-		base = http.DefaultClient
+		base = NewKeepAliveHTTPClient(2)
 	}
 	cp := *base
 	prev := base.CheckRedirect
@@ -75,11 +80,22 @@ func postRedirectSafeClient(base *http.Client) *http.Client {
 		if len(via) > 0 && req.Method != via[0].Method {
 			return http.ErrUseLastResponse
 		}
-		if prev != nil {
-			return prev(req, via)
+		if req.Response != nil {
+			switch req.Response.StatusCode {
+			case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+				return http.ErrUseLastResponse
+			}
 		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+		if err := panelCheckRedirect(req, via); err != nil {
+			return err
+		}
+		if prev != nil {
+			if err := prev(req, via); err != nil {
+				return err
+			}
+		}
+		if onFollow != nil {
+			onFollow()
 		}
 		return nil
 	}
@@ -87,7 +103,7 @@ func postRedirectSafeClient(base *http.Client) *http.Client {
 }
 
 // doTrackedPost performs a non-GET panel request and classifies transport failures as either
-// ErrNotDelivered (request never fully written) or ErrDeliveryUnknown (written, outcome unknown).
+// ErrNotDelivered (request never fully written on the final hop) or ErrDeliveryUnknown (written, outcome unknown).
 func doTrackedPost(cli *http.Client, req *http.Request) (*http.Response, error) {
 	var wrote atomic.Bool
 	trace := &httptrace.ClientTrace{
@@ -98,7 +114,11 @@ func doTrackedPost(cli *http.Client, req *http.Request) (*http.Response, error) 
 		},
 	}
 	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-	resp, err := postRedirectSafeClient(cli).Do(req)
+	resp, err := postRedirectSafeClientTracked(cli, func() {
+		// Hop N responded with 307/308 redirect; reset `wrote` before dialing/sending hop N+1
+		// so a DNS/dial/TLS failure on hop N+1 is classified as ErrNotDelivered (safe to roll back).
+		wrote.Store(false)
+	}).Do(req)
 	if err != nil {
 		if wrote.Load() {
 			return nil, fmt.Errorf("%w: %w", ErrDeliveryUnknown, redactErr(err))
@@ -944,7 +964,7 @@ func (c *UniProxyClient) doGet(ctx context.Context, fullURL, ifNoneMatch string)
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := getRedirectSafeClient(c.http).Do(req)
 	if err != nil {
 		return nil, "", 0, redactErr(err)
 	}
@@ -969,7 +989,7 @@ func (c *UniProxyClient) doPostJSON(ctx context.Context, fullURL string, v any, 
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		return redactErr(err)
 	}
@@ -1039,9 +1059,33 @@ func parseAnyInt(v any) int {
 }
 
 func truncateMsg(b []byte) string {
-	s := redactQuerySecrets(strings.Join(strings.Fields(string(b)), " "))
-	if len(s) > 200 {
-		return s[:200] + "..."
+	const (
+		maxInputBytes  = 1024
+		maxOutputBytes = 200
+	)
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	wasCapped := false
+	if len(trimmed) > maxInputBytes {
+		wasCapped = true
+		cut := maxInputBytes
+		for cut > 0 && maxInputBytes-cut < utf8.UTFMax && !utf8.RuneStart(trimmed[cut]) {
+			cut--
+		}
+		trimmed = trimmed[:cut]
+	}
+	s := redactQuerySecrets(strings.Join(strings.Fields(string(trimmed)), " "))
+	if len(s) > maxOutputBytes {
+		cut := maxOutputBytes
+		for cut > 0 && maxOutputBytes-cut < utf8.UTFMax && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut] + "..."
+	}
+	if wasCapped {
+		return s + "..."
 	}
 	return s
 }
