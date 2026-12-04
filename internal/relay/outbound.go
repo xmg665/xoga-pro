@@ -1308,13 +1308,14 @@ type wsClientConn struct {
 	br *bufio.Reader
 
 	readMu      sync.Mutex
+	readEOF     bool
 	frameRem    int64
 	masked      bool
 	maskKey     [4]byte
 	maskPos     int
 	hdrBuf      [14]byte // preserves partial WS frame header across read timeouts
 	hdrRead     int
-	ctrlOp      byte // 0=none, 0x9=ping, 0xFF=discard
+	ctrlOp      byte // 0=none, 0x8=close, 0x9=ping, 0xFF=discard
 	ctrlRem     int64
 	ctrlMasked  bool
 	ctrlMaskKey [4]byte
@@ -1325,13 +1326,17 @@ type wsClientConn struct {
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
 
-	// Pong replies queued by Read. The reader never blocks on writeMu (a Write stalled on a slow
-	// peer would otherwise freeze downloads); whoever holds writeMu flushes the latest pong
-	// (RFC 6455 5.5.3 allows answering only the most recent Ping) before releasing it.
-	pongMu      sync.Mutex
-	pongPending bool
-	pongData    [125]byte
-	pongLen     int
+	// Control replies (Pong / Close) queued by Read. The reader never blocks on writeMu (a Write
+	// stalled on a slow peer would otherwise freeze downloads); whoever holds writeMu flushes any
+	// pending control replies before releasing it.
+	pongMu       sync.Mutex
+	pongPending  bool
+	pongData     [125]byte
+	pongLen      int
+	closePending bool
+	closeSent    bool
+	closeCode    [2]byte
+	closeLen     int
 }
 
 func (w *wsClientConn) SetWriteDeadline(t time.Time) error {
@@ -1353,8 +1358,45 @@ func (w *wsClientConn) SetDeadline(t time.Time) error {
 func (w *wsClientConn) Read(p []byte) (int, error) {
 	w.readMu.Lock()
 	defer w.readMu.Unlock()
+	if w.readEOF {
+		return 0, io.EOF
+	}
 	for w.frameRem == 0 {
 		if w.ctrlOp != 0 {
+			if w.ctrlOp == 0x8 {
+				for w.ctrlRem > 0 {
+					n, err := w.br.Read(w.ctrlBuf[w.ctrlRead : w.ctrlRead+int(w.ctrlRem)])
+					w.ctrlRead += n
+					w.ctrlRem -= int64(n)
+					if w.ctrlRem <= 0 {
+						break
+					}
+					if err != nil {
+						if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+							w.ctrlOp = 0
+							w.ctrlRead = 0
+							w.readEOF = true
+							return 0, io.EOF
+						}
+						return 0, err
+					}
+				}
+				closeData := w.ctrlBuf[:w.ctrlRead]
+				if w.ctrlMasked {
+					for i := range closeData {
+						closeData[i] ^= w.ctrlMaskKey[i&3]
+					}
+				}
+				var replyCode []byte
+				if len(closeData) >= 2 {
+					replyCode = closeData[:2]
+				}
+				w.ctrlOp = 0
+				w.ctrlRead = 0
+				w.readEOF = true
+				w.queueClose(replyCode)
+				return 0, io.EOF
+			}
 			if w.ctrlOp == 0x9 {
 				for w.ctrlRem > 0 {
 					n, err := w.br.Read(w.ctrlBuf[w.ctrlRead : w.ctrlRead+int(w.ctrlRem)])
@@ -1454,7 +1496,17 @@ func (w *wsClientConn) Read(p []byte) (int, error) {
 			copy(mkey[:], w.hdrBuf[pos:pos+4])
 		}
 		if op == 0x8 {
-			return 0, io.EOF
+			if plen == 0 {
+				w.readEOF = true
+				w.queueClose(nil)
+				return 0, io.EOF
+			}
+			w.ctrlOp = 0x8
+			w.ctrlRem = plen
+			w.ctrlMasked = masked
+			w.ctrlMaskKey = mkey
+			w.ctrlRead = 0
+			continue
 		}
 		if op == 0x9 { // Ping -> reply masked Pong with bounded write deadline
 			if plen == 0 {
@@ -1517,49 +1569,78 @@ func (w *wsClientConn) queuePong(data []byte) {
 	}
 }
 
-func (w *wsClientConn) hasPendingPong() bool {
+// queueClose records a best-effort Close reply without blocking the reader on writeMu.
+func (w *wsClientConn) queueClose(code []byte) {
 	w.pongMu.Lock()
-	defer w.pongMu.Unlock()
-	return w.pongPending
-}
-
-// flushPendingPongLocked writes the queued Pong (if any). Caller must hold writeMu.
-func (w *wsClientConn) flushPendingPongLocked() {
-	w.pongMu.Lock()
-	if !w.pongPending {
+	if w.closeSent || w.closePending {
 		w.pongMu.Unlock()
 		return
 	}
-	var buf [125]byte
-	n := copy(buf[:], w.pongData[:w.pongLen])
-	w.pongPending = false
+	w.closeLen = copy(w.closeCode[:], code)
+	w.closePending = true
 	w.pongMu.Unlock()
-	_ = w.writeControlFrameLocked(0xA, buf[:n])
+	if w.writeMu.TryLock() {
+		w.unlockWrite()
+	}
 }
 
-// unlockWrite flushes any queued Pong and releases writeMu. The re-check after Unlock closes the
-// race where a reader queued a pong after our flush but failed TryLock because we still held it.
+func (w *wsClientConn) hasPendingControl() bool {
+	w.pongMu.Lock()
+	defer w.pongMu.Unlock()
+	return w.pongPending || (w.closePending && !w.closeSent)
+}
+
+// flushPendingControlLocked writes any queued Pong and/or Close reply. Caller must hold writeMu.
+func (w *wsClientConn) flushPendingControlLocked() {
+	w.pongMu.Lock()
+	pongPend := w.pongPending
+	var pongBuf [125]byte
+	var pongN int
+	if pongPend {
+		pongN = copy(pongBuf[:], w.pongData[:w.pongLen])
+		w.pongPending = false
+	}
+	closePend := w.closePending && !w.closeSent
+	var closeBuf [2]byte
+	var closeN int
+	if closePend {
+		closeN = copy(closeBuf[:], w.closeCode[:w.closeLen])
+		w.closePending = false
+		w.closeSent = true
+	}
+	w.pongMu.Unlock()
+
+	if pongPend {
+		_ = w.writeControlFrameWithTimeoutLocked(0xA, pongBuf[:pongN], 5*time.Second)
+	}
+	if closePend {
+		_ = w.writeControlFrameWithTimeoutLocked(0x8, closeBuf[:closeN], 100*time.Millisecond)
+	}
+}
+
+// unlockWrite flushes any queued control frames and releases writeMu. The re-check after Unlock
+// closes the race where a reader queued a frame after our flush but failed TryLock while held.
 func (w *wsClientConn) unlockWrite() {
 	for {
-		w.flushPendingPongLocked()
+		w.flushPendingControlLocked()
 		w.writeMu.Unlock()
-		if !w.hasPendingPong() || !w.writeMu.TryLock() {
+		if !w.hasPendingControl() || !w.writeMu.TryLock() {
 			return
 		}
 	}
 }
 
-// writeControlFrameLocked writes a control frame with a bounded (<=5s) write deadline so a
+// writeControlFrameWithTimeoutLocked writes a control frame with a bounded write deadline so a
 // stalled peer cannot pin writeMu for the full data write deadline. Caller must hold writeMu.
-func (w *wsClientConn) writeControlFrameLocked(opcode byte, p []byte) error {
+func (w *wsClientConn) writeControlFrameWithTimeoutLocked(opcode byte, p []byte, maxWait time.Duration) error {
 	if len(p) > 125 {
 		p = p[:125]
 	}
 
 	w.deadlineMu.Lock()
-	pongDL := time.Now().Add(5 * time.Second)
-	if w.writeDeadline.IsZero() || pongDL.Before(w.writeDeadline) {
-		_ = w.Conn.SetWriteDeadline(pongDL)
+	ctrlDL := time.Now().Add(maxWait)
+	if w.writeDeadline.IsZero() || ctrlDL.Before(w.writeDeadline) {
+		_ = w.Conn.SetWriteDeadline(ctrlDL)
 	}
 	w.deadlineMu.Unlock()
 	defer func() {
@@ -1821,17 +1902,32 @@ func dialSOCKS5UDPAssociate(ctx context.Context, out acl.OutboundNode, resolver 
 			c.Close()
 			return nil, err
 		}
-		// Resolve domain BND.ADDR to IP respecting ctx so relayAddr is usable
-		domainName := string(b[:l[0]])
+		// Resolve domain BND.ADDR to IP respecting ctx and custom resolver so relayAddr is usable
+		domainName := strings.TrimSpace(string(b[:l[0]]))
 		bndPort = int(binary.BigEndian.Uint16(b[l[0]:]))
-		if resolver != nil {
-			if addr, rerr := resolver.Resolve(ctx, domainName, dns.StrategyIPv4First, false); rerr == nil && addr.IsValid() {
-				bndIP = net.IP(addr.AsSlice())
+		if domainName != "" {
+			hasStrat := out.ListenStrategy != ""
+			strat := dns.ParseStrategy(out.ListenStrategy)
+			if !hasStrat {
+				if out.ListenIPv4 != "" && out.ListenIPv6 == "" {
+					strat = dns.StrategyIPv4Only
+					hasStrat = true
+				} else if out.ListenIPv6 != "" && out.ListenIPv4 == "" {
+					strat = dns.StrategyIPv6Only
+					hasStrat = true
+				}
 			}
-		}
-		if len(bndIP) == 0 {
-			if ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, domainName); lerr == nil && len(ips) > 0 {
-				bndIP = ips[0].IP
+			if lit, perr := netip.ParseAddr(strings.Trim(domainName, "[]")); perr == nil {
+				bndIP = net.IP(lit.Unmap().AsSlice())
+			} else if resolver != nil {
+				if addr, rerr := resolver.Resolve(ctx, domainName, strat, hasStrat); rerr == nil && addr.IsValid() {
+					bndIP = net.IP(addr.Unmap().AsSlice())
+				}
+			}
+			if len(bndIP) == 0 {
+				if ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, domainName); lerr == nil && len(ips) > 0 {
+					bndIP = selectIPAddrByStrategy(ips, strat, hasStrat)
+				}
 			}
 		}
 	default:
@@ -1970,9 +2066,60 @@ func (s *socks5UDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		srcPort := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
 		pos += 2
-		copied := copy(p, raw[pos:n])
-		return copied, &net.UDPAddr{IP: srcIP, Port: srcPort}, nil
+		payload := raw[pos:n]
+		addr := &net.UDPAddr{IP: srcIP, Port: srcPort}
+		copied := copy(p, payload)
+		if len(p) < len(payload) {
+			return copied, addr, io.ErrShortBuffer
+		}
+		return copied, addr, nil
 	}
+}
+
+func selectIPAddrByStrategy(ips []net.IPAddr, strat dns.Strategy, hasStrat bool) net.IP {
+	if hasStrat && strat == dns.StrategyIPv4Only {
+		for _, a := range ips {
+			if ip4 := a.IP.To4(); ip4 != nil {
+				return ip4
+			}
+		}
+		return nil
+	}
+	if hasStrat && strat == dns.StrategyIPv6Only {
+		for _, a := range ips {
+			if a.IP.To4() == nil && a.IP.To16() != nil {
+				return a.IP
+			}
+		}
+		return nil
+	}
+	if strat == dns.StrategyIPv6First {
+		for _, a := range ips {
+			if a.IP.To4() == nil && a.IP.To16() != nil {
+				return a.IP
+			}
+		}
+		for _, a := range ips {
+			if ip4 := a.IP.To4(); ip4 != nil {
+				return ip4
+			}
+		}
+	} else {
+		for _, a := range ips {
+			if ip4 := a.IP.To4(); ip4 != nil {
+				return ip4
+			}
+		}
+		for _, a := range ips {
+			if a.IP.To4() == nil && a.IP.To16() != nil {
+				return a.IP
+			}
+		}
+	}
+	if len(ips) > 0 {
+		return ips[0].IP
+	}
+	return nil
 }
 
 func (s *socks5UDPPacketConn) Close() error {

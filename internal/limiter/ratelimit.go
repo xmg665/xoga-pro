@@ -101,8 +101,11 @@ func (b *Bucket) WaitContext(ctx context.Context, n int) error {
 		if bps <= 0 {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Cost of n bytes in nanoseconds: n * 1e9 / bps
-		costNano = (int64(n) * 1_000_000_000) / bps
+		costNano = costDurationNano(n, bps)
 		if costNano <= 0 {
 			return nil
 		}
@@ -133,6 +136,9 @@ func (b *Bucket) WaitContext(ctx context.Context, n int) error {
 			}
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if b.nextFreeNano.CompareAndSwap(prev, next) {
 			targetNano = next
 			break
@@ -143,6 +149,10 @@ func (b *Bucket) WaitContext(ctx context.Context, n int) error {
 		if b.rateBps.Load() <= 0 || b.epoch.Load() != startEpoch {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			b.refund(targetNano, costNano, startEpoch)
+			return err
+		}
 		rem := targetNano - time.Now().UnixNano()
 		if rem <= int64(time.Millisecond) {
 			return nil
@@ -152,7 +162,7 @@ func (b *Bucket) WaitContext(ctx context.Context, n int) error {
 			step = sleepStepNano
 		}
 		if !sleepOrDone(done, time.Duration(step)) {
-			b.refund(targetNano, costNano)
+			b.refund(targetNano, costNano, startEpoch)
 			return ctx.Err()
 		}
 		if step == rem {
@@ -161,16 +171,52 @@ func (b *Bucket) WaitContext(ctx context.Context, n int) error {
 	}
 }
 
-// refund returns the unused tail of a cancelled reservation ending at targetNano, but only when it is
-// still the newest reservation (otherwise later waiters already queued behind it keep their slots).
-func (b *Bucket) refund(targetNano, costNano int64) {
-	now := time.Now().UnixNano()
-	restored := targetNano - costNano
-	if restored < now {
-		restored = now
+func costDurationNano(n int, bps int64) int64 {
+	if n <= 0 || bps <= 0 {
+		return 0
 	}
-	if restored < targetNano {
-		b.nextFreeNano.CompareAndSwap(targetNano, restored)
+	const maxSafeN = (1<<63 - 1) / 1_000_000_000
+	if int64(n) > maxSafeN {
+		sec := int64(n) / bps
+		rem := int64(n) % bps
+		return sec*1_000_000_000 + (rem*1_000_000_000)/bps
+	}
+	return (int64(n) * 1_000_000_000) / bps
+}
+
+// refund returns the unused portion of a cancelled reservation [targetNano-costNano, targetNano]
+// without underflowing below the GCRA burst floor (now - 250ms) or leaving phantom debt when
+// multiple concurrent waiters cancel out of order.
+func (b *Bucket) refund(targetNano, costNano int64, startEpoch uint64) {
+	const burstWindowNano = int64(250 * time.Millisecond)
+	for {
+		if b.rateBps.Load() <= 0 || b.epoch.Load() != startEpoch {
+			return
+		}
+		now := time.Now().UnixNano()
+		minBase := now - burstWindowNano
+		effBase := targetNano - costNano
+		if effBase < minBase {
+			effBase = minBase
+		}
+		refundable := targetNano - effBase
+		if refundable <= 0 {
+			return
+		}
+		cur := b.nextFreeNano.Load()
+		if cur <= minBase {
+			return
+		}
+		restored := cur - refundable
+		if restored < minBase {
+			restored = minBase
+		}
+		if restored >= cur {
+			return
+		}
+		if b.nextFreeNano.CompareAndSwap(cur, restored) {
+			return
+		}
 	}
 }
 

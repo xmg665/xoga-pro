@@ -3,7 +3,9 @@
 package relay
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"syscall"
@@ -15,6 +17,7 @@ import (
 )
 
 func tryCopyFromRawTCP(
+	relayCtx context.Context,
 	dst net.Conn,
 	srcTCP *net.TCPConn,
 	slabSize int,
@@ -25,10 +28,11 @@ func tryCopyFromRawTCP(
 	abortPeer *atomic.Bool,
 	peerDone *atomic.Bool,
 	lastActive *atomic.Int64,
-) bool {
+	connClosed *atomic.Bool,
+) (bool, error) {
 	rawConn, err := srcTCP.SyscallConn()
 	if err != nil {
-		return false
+		return false, nil
 	}
 
 	var bp *[]byte
@@ -38,15 +42,25 @@ func tryCopyFromRawTCP(
 		}
 	}()
 
+	var readDeadlineAt, writeDeadlineAt time.Time
+	var lastEffIdle time.Duration
 	for {
 		if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
-			return true
+			return true, nil
 		}
 		effIdle := effectiveIdle(idleTimeout, peerDone)
-		_ = srcTCP.SetReadDeadline(time.Now().Add(effIdle))
+		if effIdle != lastEffIdle {
+			readDeadlineAt = time.Time{}
+			lastEffIdle = effIdle
+		}
+		now := time.Now()
+		if dl, ok := refreshDeadlineIfNeeded(now, readDeadlineAt, effIdle); ok {
+			_ = srcTCP.SetReadDeadline(dl)
+			readDeadlineAt = dl
+		}
 		if abortPeer != nil && abortPeer.Load() {
-			_ = srcTCP.SetReadDeadline(time.Now())
-			return true
+			_ = srcTCP.SetReadDeadline(now)
+			return true, nil
 		}
 		var nr int
 		var readErr error
@@ -86,19 +100,32 @@ func tryCopyFromRawTCP(
 			}
 			if user != nil {
 				if ul := user.EffectiveLimiter(); ul != nil {
-					ul.Wait(nr)
+					if err := ul.WaitContext(relayCtx, nr); err != nil {
+						return true, nil
+					}
 				}
+			}
+			if nodeLim != nil {
+				if err := nodeLim.WaitContext(relayCtx, nr); err != nil {
+					return true, nil
+				}
+			}
+			if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
+				return true, nil
+			}
+			if user != nil {
 				if isUpload {
 					user.AddUpload(int64(nr))
 				} else {
 					user.AddDownload(int64(nr))
 				}
 			}
-			if nodeLim != nil {
-				nodeLim.Wait(nr)
-			}
 
-			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			wNow := time.Now()
+			if dl, ok := refreshDeadlineIfNeeded(wNow, writeDeadlineAt, idleTimeout); ok {
+				_ = dst.SetWriteDeadline(dl)
+				writeDeadlineAt = dl
+			}
 			nw, werr := writeFull(dst, (*bp)[:nr])
 			if nw > 0 && lastActive != nil {
 				lastActive.Store(time.Now().UnixNano())
@@ -108,19 +135,53 @@ func tryCopyFromRawTCP(
 				bp = nil
 			}
 			if werr != nil || nw != nr {
-				return true
+				if werr == nil {
+					werr = io.ErrShortWrite
+				}
+				if isNetTimeout(werr) {
+					return true, &stalledWriteError{err: werr}
+				}
+				if errors.Is(werr, net.ErrClosed) {
+					if connClosed != nil {
+						connClosed.Store(true)
+					}
+					return true, nil
+				}
+				return true, werr
 			}
 		}
-		if eof || readErr != nil {
-			return true
+		if eof {
+			return true, nil
+		}
+		if readErr != nil {
+			if errors.Is(readErr, net.ErrClosed) {
+				if connClosed != nil {
+					connClosed.Store(true)
+				}
+				return true, nil
+			}
+			if isHardCopyErr(readErr) {
+				return true, readErr
+			}
+			return true, nil
 		}
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
+					readDeadlineAt = time.Time{}
 					continue
 				}
 			}
-			return true
+			if errors.Is(rerr, net.ErrClosed) {
+				if connClosed != nil {
+					connClosed.Store(true)
+				}
+				return true, nil
+			}
+			if isHardCopyErr(rerr) {
+				return true, rerr
+			}
+			return true, nil
 		}
 	}
 }

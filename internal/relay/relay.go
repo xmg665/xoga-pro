@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -31,18 +32,51 @@ func PipeBidirectional(
 	TuneTCP(clientConn)
 	TuneTCP(remoteConn)
 
+	relayCtx, cancelRelay := context.WithCancel(context.Background())
+	defer cancelRelay()
+
+	if user != nil {
+		if dc := user.DisabledDone(); dc != nil {
+			select {
+			case <-dc:
+				cancelRelay()
+				_ = clientConn.Close()
+				_ = remoteConn.Close()
+				return
+			default:
+				go func() {
+					select {
+					case <-dc:
+						cancelRelay()
+					case <-relayCtx.Done():
+					}
+				}()
+			}
+		}
+	}
+
 	if len(initialClientPayload) > 0 {
+		n := len(initialClientPayload)
 		if user != nil {
 			if ul := user.EffectiveLimiter(); ul != nil {
-				ul.Wait(len(initialClientPayload))
+				if err := ul.WaitContext(relayCtx, n); err != nil {
+					return
+				}
 			}
-			user.AddUpload(int64(len(initialClientPayload)))
 		}
 		if nodeLim != nil {
-			nodeLim.Wait(len(initialClientPayload))
+			if err := nodeLim.WaitContext(relayCtx, n); err != nil {
+				return
+			}
+		}
+		if user != nil {
+			if user.IsDisabled() {
+				return
+			}
+			user.AddUpload(int64(n))
 		}
 		_ = remoteConn.SetWriteDeadline(time.Now().Add(idleTimeout))
-		if _, err := remoteConn.Write(initialClientPayload); err != nil {
+		if _, err := writeFull(remoteConn, initialClientPayload); err != nil {
 			return
 		}
 	}
@@ -52,26 +86,33 @@ func PipeBidirectional(
 	var abortDownload atomic.Bool
 	var uploadPeerDone atomic.Bool
 	var downloadPeerDone atomic.Bool
+	var connClosed atomic.Bool
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
 
 	// Upload: client -> remote (1 child goroutine)
 	go func() {
 		defer close(uploadDone)
-		upErr := copyOneWay(remoteConn, clientConn, user, nodeLim, true, idleTimeout, enableZeroCopy, &abortUpload, &uploadPeerDone, &lastActive)
+		upErr := copyOneWay(relayCtx, remoteConn, clientConn, user, nodeLim, true, idleTimeout, enableZeroCopy, &abortUpload, &uploadPeerDone, &lastActive, &connClosed)
 		if user != nil && user.IsDisabled() {
 			// User was disabled/kicked mid-stream -> immediately sever remoteConn too so download never lingers!
 			abortDownload.Store(true)
+			cancelRelay()
 			_ = remoteConn.Close()
 			_ = clientConn.Close()
 			return
 		}
-		if upErr != nil && !abortUpload.Load() {
-			// Upload died with a hard (non-EOF) error such as client RST or a failed write to remote:
-			// the stream is broken, so stop the download promptly instead of letting it linger
-			// until the remote closes or the idle timeout fires.
+		if (upErr != nil && !abortUpload.Load()) || connClosed.Load() {
+			// Upload died with a hard (non-EOF) error such as client RST, a failed write to remote,
+			// or local socket close: the stream is broken, so stop the download promptly instead of
+			// letting it linger until the remote closes or the idle timeout fires.
 			abortDownload.Store(true)
+			cancelRelay()
 			_ = remoteConn.SetReadDeadline(time.Now())
+			return
+		}
+		if abortUpload.Load() {
+			cancelRelay()
 			return
 		}
 		if !tryHalfCloseWrite(remoteConn) {
@@ -83,17 +124,29 @@ func PipeBidirectional(
 	}()
 
 	// Download: remote -> client (inline on current goroutine -> eliminates 1 goroutine + 4-8 KiB stack per connection!)
-	_ = copyOneWay(clientConn, remoteConn, user, nodeLim, false, idleTimeout, enableZeroCopy, &abortDownload, &downloadPeerDone, &lastActive)
+	downErr := copyOneWay(relayCtx, clientConn, remoteConn, user, nodeLim, false, idleTimeout, enableZeroCopy, &abortDownload, &downloadPeerDone, &lastActive, &connClosed)
 	if user != nil && user.IsDisabled() {
 		abortUpload.Store(true)
+		cancelRelay()
 		_ = clientConn.Close()
 		_ = remoteConn.Close()
+	} else if (downErr != nil && !abortDownload.Load()) || connClosed.Load() {
+		// Download failed with a hard error (remote RST, broken write to client, or write stall)
+		// or local socket close: skip tryHalfCloseWrite(clientConn) (which can block 5s sending
+		// TLS close_notify into a dead stream) and unwind upload immediately instead of lingering 15s!
+		abortUpload.Store(true)
+		cancelRelay()
+		_ = clientConn.SetReadDeadline(time.Now())
+	} else if abortDownload.Load() {
+		abortUpload.Store(true)
+		cancelRelay()
 	} else {
 		flushResponseHeader(clientConn)
 		if !tryHalfCloseWrite(clientConn) {
 			// Framing protocols without half-close (VMess, WS, SS, AnyTLS) cannot notify peer via CloseWrite:
 			// atomically flag abortUpload BEFORE SetReadDeadline(now) so the upload loop can never clobber it back to +idleTimeout!
 			abortUpload.Store(true)
+			cancelRelay()
 			_ = clientConn.SetReadDeadline(time.Now())
 		} else {
 			// Bound half-closed client linger to at most 15s once remote has already closed.
@@ -124,6 +177,21 @@ func isStreamStillActive(lastActive *atomic.Int64, effIdle time.Duration) bool {
 	return time.Since(time.Unix(0, lastActive.Load())) < effIdle
 }
 
+// refreshDeadlineIfNeeded coalesces SetReadDeadline / SetWriteDeadline calls under load so active
+// streams do not reset runtime timers on every single Read/Write chunk. Short timeouts (<= 2s)
+// always refresh so sub-second tests stay exact; longer timeouts refresh once remaining margin
+// shrinks by >= min(dur/4, 1s) or whenever the target deadline moves earlier (e.g. peerDone).
+func refreshDeadlineIfNeeded(now, curDL time.Time, dur time.Duration) (time.Time, bool) {
+	want := now.Add(dur)
+	if curDL.IsZero() || dur <= 2*time.Second || want.Before(curDL) {
+		return want, true
+	}
+	if want.Sub(curDL) >= min(dur/4, time.Second) {
+		return want, true
+	}
+	return curDL, false
+}
+
 // isHardCopyErr reports whether a copy loop ended because of a genuine stream failure rather than
 // a clean EOF / peer FIN inside a framed protocol, a local close, or an idle timeout (idle
 // timeouts are already shared across both directions).
@@ -142,6 +210,7 @@ func isHardCopyErr(err error) bool {
 // copyOneWay relays src -> dst until EOF, error, idle timeout or peer abort. It returns a non-nil
 // error only for hard failures (see isHardCopyErr); clean EOF, idle expiry and aborts return nil.
 func copyOneWay(
+	relayCtx context.Context,
 	dst net.Conn,
 	src net.Conn,
 	user *stats.UserEntry,
@@ -152,6 +221,7 @@ func copyOneWay(
 	abortPeer *atomic.Bool,
 	peerDone *atomic.Bool,
 	lastActive *atomic.Int64,
+	connClosed *atomic.Bool,
 ) error {
 	srcTCP, srcIsTCP := unwrapTCP(src)
 
@@ -160,6 +230,8 @@ func copyOneWay(
 	// and preserves active low-rate & unidirectional streams using shared bidirectional `lastActive`!
 	if enableZeroCopy && srcIsTCP {
 		if dstTCP, ok1 := unwrapTCP(dst); ok1 {
+			var readDeadlineAt, writeDeadlineAt time.Time
+			var lastEffIdle time.Duration
 			for {
 				if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
 					return nil
@@ -169,6 +241,11 @@ func copyOneWay(
 					break
 				}
 				effIdle := effectiveIdle(idleTimeout, peerDone)
+				if effIdle != lastEffIdle {
+					readDeadlineAt = time.Time{}
+					writeDeadlineAt = time.Time{}
+					lastEffIdle = effIdle
+				}
 				// Use half of effIdle as the splice read-deadline slice so low-rate
 				// unidirectional splice transfers (<256 KiB per window) always return
 				// and refresh shared `lastActive` well before the peer direction reaches effIdle.
@@ -177,9 +254,14 @@ func copyOneWay(
 					spliceSlice = effIdle
 				}
 				now := time.Now()
-				writeDeadline := now.Add(effIdle + 15*time.Second)
-				_ = srcTCP.SetReadDeadline(now.Add(spliceSlice))
-				_ = dstTCP.SetWriteDeadline(writeDeadline)
+				if dl, ok := refreshDeadlineIfNeeded(now, readDeadlineAt, spliceSlice); ok {
+					_ = srcTCP.SetReadDeadline(dl)
+					readDeadlineAt = dl
+				}
+				if dl, ok := refreshDeadlineIfNeeded(now, writeDeadlineAt, effIdle+15*time.Second); ok {
+					_ = dstTCP.SetWriteDeadline(dl)
+					writeDeadlineAt = dl
+				}
 				if abortPeer != nil && abortPeer.Load() {
 					_ = srcTCP.SetReadDeadline(now)
 					return nil
@@ -203,12 +285,13 @@ func copyOneWay(
 					}
 					continue
 				}
-				if spliceTimeoutIsReadSide(err, writeDeadline, time.Now()) {
+				if spliceTimeoutIsReadSide(err, writeDeadlineAt, time.Now()) {
 					// Only the read-side idle slice expired: nothing was left in the splice pipe
 					// (splice drains src into the pipe only when data is readable), so it is safe to
 					// keep going while the stream is active in either direction.
 					effIdleNow := effectiveIdle(idleTimeout, peerDone)
 					if n > 0 || isStreamStillActive(lastActive, effIdleNow) {
+						readDeadlineAt = time.Time{}
 						continue
 					}
 					return nil
@@ -218,6 +301,12 @@ func copyOneWay(
 				// longer be continued without corruption -> terminate it.
 				if isNetTimeout(err) {
 					return &stalledWriteError{err: err}
+				}
+				if errors.Is(err, net.ErrClosed) {
+					if connClosed != nil {
+						connClosed.Store(true)
+					}
+					return nil
 				}
 				if isHardCopyErr(err) {
 					return err
@@ -235,22 +324,34 @@ func copyOneWay(
 	// Fast-path 2: when `src` is a raw *net.TCPConn (e.g. `remoteConn` download across all VMess/VLESS/Trojan/SS streams!),
 	// use `syscall.RawConn.Read` on Unix so `bp` is returned to `bufpool` BEFORE parking in epoll on `EAGAIN`.
 	// Active streams perform the exact same 1 `read(2)` syscall/chunk, while 4,000+ idle connections hold 0 B of heap!
-	if srcIsTCP && tryCopyFromRawTCP(dst, srcTCP, slabSize, user, nodeLim, isUpload, idleTimeout, abortPeer, peerDone, lastActive) {
-		return nil
+	if srcIsTCP {
+		if handled, err := tryCopyFromRawTCP(relayCtx, dst, srcTCP, slabSize, user, nodeLim, isUpload, idleTimeout, abortPeer, peerDone, lastActive, connClosed); handled {
+			return err
+		}
 	}
 
 	bp := bufpool.Get(slabSize)
 	buf := *bp
 	defer bufpool.Put(bp)
 
+	var readDeadlineAt, writeDeadlineAt time.Time
+	var lastEffIdle time.Duration
 	for {
 		if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
 			return nil
 		}
 		effIdle := effectiveIdle(idleTimeout, peerDone)
-		_ = src.SetReadDeadline(time.Now().Add(effIdle))
+		if effIdle != lastEffIdle {
+			readDeadlineAt = time.Time{}
+			lastEffIdle = effIdle
+		}
+		now := time.Now()
+		if dl, ok := refreshDeadlineIfNeeded(now, readDeadlineAt, effIdle); ok {
+			_ = src.SetReadDeadline(dl)
+			readDeadlineAt = dl
+		}
 		if abortPeer != nil && abortPeer.Load() {
-			_ = src.SetReadDeadline(time.Now())
+			_ = src.SetReadDeadline(now)
 			return nil
 		}
 		nr, rerr := src.Read(buf)
@@ -260,19 +361,32 @@ func copyOneWay(
 			}
 			if user != nil {
 				if ul := user.EffectiveLimiter(); ul != nil {
-					ul.Wait(nr)
+					if err := ul.WaitContext(relayCtx, nr); err != nil {
+						return nil
+					}
 				}
+			}
+			if nodeLim != nil {
+				if err := nodeLim.WaitContext(relayCtx, nr); err != nil {
+					return nil
+				}
+			}
+			if (user != nil && user.IsDisabled()) || (abortPeer != nil && abortPeer.Load()) {
+				return nil
+			}
+			if user != nil {
 				if isUpload {
 					user.AddUpload(int64(nr))
 				} else {
 					user.AddDownload(int64(nr))
 				}
 			}
-			if nodeLim != nil {
-				nodeLim.Wait(nr)
-			}
 
-			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			wNow := time.Now()
+			if dl, ok := refreshDeadlineIfNeeded(wNow, writeDeadlineAt, idleTimeout); ok {
+				_ = dst.SetWriteDeadline(dl)
+				writeDeadlineAt = dl
+			}
 			nw, werr := writeFull(dst, buf[:nr])
 			if nw > 0 && lastActive != nil {
 				lastActive.Store(time.Now().UnixNano())
@@ -282,10 +396,13 @@ func copyOneWay(
 					werr = io.ErrShortWrite
 				}
 				if isNetTimeout(werr) {
-					// A write stall past its deadline is a hard failure (unlike an idle read timeout).
+					// A write stall past its deadline (writeDeadlineAt) is a hard failure (unlike an idle read timeout).
 					return &stalledWriteError{err: werr}
 				}
 				if errors.Is(werr, net.ErrClosed) {
+					if connClosed != nil {
+						connClosed.Store(true)
+					}
 					return nil
 				}
 				return werr
@@ -294,8 +411,15 @@ func copyOneWay(
 		if rerr != nil {
 			if isNetTimeout(rerr) && !(user != nil && user.IsDisabled()) && !(abortPeer != nil && abortPeer.Load()) {
 				if isStreamStillActive(lastActive, effectiveIdle(idleTimeout, peerDone)) {
+					readDeadlineAt = time.Time{}
 					continue
 				}
+			}
+			if errors.Is(rerr, net.ErrClosed) {
+				if connClosed != nil {
+					connClosed.Store(true)
+				}
+				return nil
 			}
 			if isHardCopyErr(rerr) {
 				return rerr
