@@ -313,7 +313,8 @@ type Server struct {
 	hy2Listener  *quic.Listener
 
 	closed      atomic.Bool
-	wg          sync.WaitGroup
+	wg          sync.WaitGroup // accept loops / UDP readers
+	connWg      sync.WaitGroup // per-connection handler goroutines (TCP handleConn, hysteria2 conns)
 	connsMu     sync.Mutex
 	nextSrvConn uint64
 	activeConns map[uint64]io.Closer
@@ -562,25 +563,60 @@ func (s *Server) Close() {
 			_ = c.Close()
 		}
 	}
+	// Accept loops have exited once wg drains, so no further connWg.Add can race with Wait below.
 	s.wg.Wait()
+	s.waitConnHandlers(connDrainTimeout)
+}
+
+// connDrainTimeout bounds how long Close waits for per-connection handlers to unwind after their
+// conns were force-closed, so a stuck handler cannot hang node reload/shutdown forever.
+const connDrainTimeout = 5 * time.Second
+
+func (s *Server) waitConnHandlers(timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		s.connWg.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		logger.Warnf("[node %d] close: connection handlers still running after %v; continuing shutdown", s.cfg.NodeID, timeout)
+		return false
+	}
 }
 
 func (s *Server) acceptLoop() {
 	defer s.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := s.tcpLn.Accept()
 		if err != nil {
 			if s.closed.Load() {
 				return
 			}
-			var ne net.Error
-			if (errors.As(err, &ne) && ne.Temporary()) || strings.Contains(err.Error(), "too many open files") {
-				time.Sleep(50 * time.Millisecond)
+			if transport.IsTemporaryAcceptError(err) {
+				if backoff == 0 {
+					backoff = 5 * time.Millisecond
+				} else if backoff *= 2; backoff > time.Second {
+					backoff = time.Second
+				}
+				logger.Warnf("[node %d] accept error: %v; retrying in %v", s.cfg.NodeID, err, backoff)
+				time.Sleep(backoff)
 				continue
 			}
+			logger.Errorf("[node %d] accept loop on %s stopped: %v; inbound no longer accepting connections", s.cfg.NodeID, s.tcpLn.Addr(), err)
 			return
 		}
-		go s.handleConn(conn)
+		backoff = 0
+		s.connWg.Add(1)
+		go func() {
+			defer s.connWg.Done()
+			s.handleConn(conn)
+		}()
 	}
 }
 

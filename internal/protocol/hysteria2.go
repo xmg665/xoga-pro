@@ -138,13 +138,22 @@ func (s *Server) acceptHysteria2Loop(qln *quic.Listener) {
 	for {
 		qconn, err := qln.Accept(context.Background())
 		if err != nil {
-			if s.closed.Load() {
-				return
+			// With a background context, quic Listener.Accept only fails once the listener or its
+			// transport is closed (quic.ErrServerClosed or the transport close error): always terminal.
+			if !s.closed.Load() {
+				if errors.Is(err, quic.ErrServerClosed) {
+					logger.Errorf("[node %d] hysteria2 listener closed unexpectedly; inbound no longer accepting connections", s.cfg.NodeID)
+				} else {
+					logger.Errorf("[node %d] hysteria2 accept loop stopped: %v; inbound no longer accepting connections", s.cfg.NodeID, err)
+				}
 			}
-			time.Sleep(20 * time.Millisecond)
-			continue
+			return
 		}
-		go s.handleHy2Conn(qconn)
+		s.connWg.Add(1)
+		go func() {
+			defer s.connWg.Done()
+			s.handleHy2Conn(qconn)
+		}()
 	}
 }
 
@@ -374,7 +383,9 @@ func (h *hy2ConnState) handleTCPStream(qstr *quic.Stream) {
 	remoteConn, err := relay.DialOutbound(dialCtx, effectiveHost, destPort, route, h.srv.dnsRes, 10*time.Second)
 	cancel()
 	if err != nil {
-		_ = writeHy2TCPResponse(sc, false, err.Error())
+		// Never echo internal dial errors (resolver/outbound/route details) to the client.
+		logger.Debugf("[node %d] hysteria2 dial %s failed: %v", h.srv.cfg.NodeID, net.JoinHostPort(effectiveHost, strconv.Itoa(int(destPort))), err)
+		_ = writeHy2TCPResponse(sc, false, "connect failed")
 		return
 	}
 	defer remoteConn.Close()
