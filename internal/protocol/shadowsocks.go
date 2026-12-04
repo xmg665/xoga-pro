@@ -74,6 +74,117 @@ func deriveSSSubkey(cs ssCipherSpec, masterKey, salt, dst []byte) {
 	_, _ = io.ReadFull(r, dst[:cs.keySize])
 }
 
+// Shadowsocks (classic AEAD, and SS2022 without EIH) carries no user identifier, so a client whose
+// source IP has no cached user hint is authenticated by trial-decrypting with every user's key:
+// O(N users) HKDF/BLAKE3 + AEAD work that an unauthenticated peer can trigger for the price of one
+// small packet. ssScanGuard bounds that cost process-wide (the CPU is shared by every node):
+//
+//   - a global token bucket measured in key trials (ssScanTrialRate per second), shared by TCP and
+//     UDP full scans. A scan may start while the bucket is positive and is charged for the users
+//     it actually tried, so the sustained cost is bounded regardless of user count;
+//   - a per-source limit of ssScanFailLimit failed full scans per ssScanFailWindow seconds
+//     (IPv4 /32, IPv6 /64), tracked in a fixed-size lock-free table. Loopback sources are exempt
+//     because a local TCP reverse proxy would otherwise make every client share one budget.
+//
+// Clients whose IP already has a user hint skip the scan entirely, so established users keep
+// working while an attacker exhausts the scan budget.
+const (
+	ssScanTrialRate  = 200_000 // key trials per second across all full scans (~0.3 CPU core)
+	ssScanTrialBurst = 400_000
+	ssScanFailLimit  = 32 // failed full scans per source per window
+	ssScanFailWindow = 10 // seconds
+	ssScanSlots      = 4096
+)
+
+type ssScanGuard struct {
+	rate  float64
+	burst float64
+
+	mu     sync.Mutex
+	tokens float64
+	last   int64 // unix nanos of last refill
+
+	failLimit  uint32
+	failWindow int64
+	seed       uint64
+	slots      [ssScanSlots]atomic.Uint64 // hi 32 bits: window epoch, lo 32 bits: failures
+}
+
+var ssScan = newSSScanGuard(ssScanTrialRate, ssScanTrialBurst, ssScanFailLimit, ssScanFailWindow)
+
+func newSSScanGuard(rate, burst float64, failLimit uint32, failWindow int64) *ssScanGuard {
+	g := &ssScanGuard{rate: rate, burst: burst, tokens: burst, last: time.Now().UnixNano(), failLimit: failLimit, failWindow: failWindow}
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	g.seed = binary.LittleEndian.Uint64(seed[:])
+	return g
+}
+
+func (g *ssScanGuard) slotFor(ip netip.Addr) (*atomic.Uint64, bool) {
+	if ip.IsLoopback() {
+		return nil, false
+	}
+	ip = ip.Unmap()
+	b := ip.As16()
+	k := binary.LittleEndian.Uint64(b[0:8])
+	if ip.Is4() || !ip.IsValid() {
+		k ^= splitMix64(binary.LittleEndian.Uint64(b[8:16])) // IPv4 lives in the low 64 bits
+	} // IPv6: aggregate per /64, the smallest prefix normally assigned to one subscriber
+	return &g.slots[splitMix64(k^g.seed)%ssScanSlots], true
+}
+
+func (g *ssScanGuard) epoch() uint64 {
+	return uint64(time.Now().Unix()/g.failWindow) & 0xFFFFFFFF
+}
+
+// begin reports whether a full user scan may run for a packet/connection from ip.
+// On true the caller must call end with the number of users actually tried and the outcome.
+func (g *ssScanGuard) begin(ip netip.Addr) bool {
+	if slot, ok := g.slotFor(ip); ok {
+		v := slot.Load()
+		if v>>32 == g.epoch() && uint32(v) >= g.failLimit {
+			return false
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now().UnixNano()
+	g.tokens += float64(now-g.last) / 1e9 * g.rate
+	if g.tokens > g.burst {
+		g.tokens = g.burst
+	}
+	g.last = now
+	return g.tokens > 0
+}
+
+// end charges the global budget for tried key trials and records a failed scan for ip.
+func (g *ssScanGuard) end(ip netip.Addr, tried int, ok bool) {
+	g.mu.Lock()
+	g.tokens -= float64(tried)
+	g.mu.Unlock()
+	if ok {
+		return
+	}
+	slot, limited := g.slotFor(ip)
+	if !limited {
+		return
+	}
+	ep := g.epoch()
+	for {
+		v := slot.Load()
+		nv := ep<<32 | 1
+		if v>>32 == ep {
+			if uint32(v) == math.MaxUint32 {
+				return
+			}
+			nv = v + 1
+		}
+		if slot.CompareAndSwap(v, nv) {
+			return
+		}
+	}
+}
+
 func (s *Server) handleShadowsocksTCP(conn net.Conn) {
 	if s.ssSpec.is2022 {
 		s.handleSS2022TCP(conn)
@@ -108,7 +219,9 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	var plainLen [2]byte
 
 	clientIP := relay.ExtractClientIP(conn.RemoteAddr())
-	if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
+	hintIdx := -1
+	if h, ok := s.ipHints.Lookup(clientIP); ok && h < len(idx.SSUsers) {
+		hintIdx = h
 		u := &idx.SSUsers[hintIdx]
 		deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
 		if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
@@ -122,7 +235,15 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	}
 
 	if matchedUser == nil {
+		if !ssScan.begin(clientIP) {
+			return
+		}
+		tried := 0
 		for i := range idx.SSUsers {
+			if i == hintIdx {
+				continue
+			}
+			tried++
 			u := &idx.SSUsers[i]
 			deriveSSSubkey(cs, u.MasterKey, salt[:cs.saltSize], subkey[:cs.keySize])
 			aead, err := cs.makeAEAD(subkey[:cs.keySize])
@@ -138,6 +259,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 				break
 			}
 		}
+		ssScan.end(clientIP, tried, matchedUser != nil)
 	}
 	if matchedUser == nil || firstChunkLen <= 0 || firstChunkLen > 0x3FFF {
 		return
@@ -249,8 +371,14 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 			return
 		}
 	} else {
+		clientIP := relay.ExtractClientIP(conn.RemoteAddr())
+		if !ssScan.begin(clientIP) {
+			return
+		}
 		var subkey [32]byte
+		tried := 0
 		for i := range idx.SSUsers {
+			tried++
 			u := &idx.SSUsers[i]
 			deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
 			aead, err := cs.makeAEAD(subkey[:cs.keySize])
@@ -264,6 +392,7 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 				break
 			}
 		}
+		ssScan.end(clientIP, tried, matchedUser != nil)
 		if matchedUser == nil {
 			return
 		}
@@ -581,6 +710,15 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	bp := bufpool.Get(bufpool.MaxUDPSize)
 	buf := *bp
 	defer bufpool.Put(bp)
+	// Decryption scratch reused across packets: the plaintext is consumed synchronously (fast path)
+	// or copied before being handed to a worker, so no per-packet allocation is needed.
+	pbp := bufpool.Get(bufpool.MaxUDPSize)
+	plainBuf := *pbp
+	defer bufpool.Put(pbp)
+
+	// Per-packet UDP salts get their own replay filter so heavy UDP users cannot raise the false
+	// positive rate of the VMess/Shadowsocks TCP handshake filter (s.replay).
+	udpReplay := newSSUDPReplayFilter()
 
 	var zeroNonce [12]byte
 
@@ -699,10 +837,11 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		var matchedKey []byte
 		var plain []byte
 		var subkey [32]byte
-		plainBuf := make([]byte, len(ct))
 
 		clientIP := relay.ExtractClientIP(clientAddr)
-		if hintIdx, ok := s.ipHints.Lookup(clientIP); ok && hintIdx < len(idx.SSUsers) {
+		hintIdx := -1
+		if h, ok := s.ipHints.Lookup(clientIP); ok && h < len(idx.SSUsers) {
+			hintIdx = h
 			u := &idx.SSUsers[hintIdx]
 			deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
 			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
@@ -714,8 +853,17 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 			}
 		}
 
-		if matchedUser == nil {
+		if matchedUser == nil && len(idx.SSUsers) > 0 {
+			// Source addresses are spoofable, so this is bounded by the global scan budget.
+			if !ssScan.begin(clientIP) {
+				continue
+			}
+			tried := 0
 			for i := range idx.SSUsers {
+				if i == hintIdx {
+					continue
+				}
+				tried++
 				u := &idx.SSUsers[i]
 				deriveSSSubkey(cs, u.MasterKey, salt, subkey[:cs.keySize])
 				aead, err := cs.makeAEAD(subkey[:cs.keySize])
@@ -730,12 +878,13 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 					break
 				}
 			}
+			ssScan.end(clientIP, tried, matchedUser != nil)
 		}
 		if matchedUser == nil || matchedUser.IsDisabled() {
 			continue
 		}
 		// Reject replayed Shadowsocks UDP packets so attackers cannot amplify traffic or drain user quota!
-		if s.replay.CheckAndMark(salt) {
+		if udpReplay.CheckAndMark(salt) {
 			continue
 		}
 

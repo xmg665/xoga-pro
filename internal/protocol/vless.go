@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -130,6 +131,10 @@ func (s *Server) handleVLESS(conn net.Conn) {
 		}
 		s.connectAndRelay(respConn, user, destHost, destPort, preread)
 	case 0x02: // VLESS UDP (2-byte big-endian length-framed packets)
+		// Same downgrade policy as TCP/Mux: a Vision-only node rejects requests without the flow.
+		if nodeWantsVision && flow == "" {
+			return
+		}
 		if (flow == FlowVision || s.spec.Flow == FlowVision) && destPort == 443 {
 			// Per XTLS-Vision spec, reject UDP:443 QUIC so client falls back to TCP TLS 1.3
 			return
@@ -271,6 +276,15 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 	}
 	defer targetUDP.Close()
 
+	// cmd 0x02 is a single-destination UDP stream, so on a direct route only datagrams from the
+	// resolved target may be relayed back; anything else is an off-path injection (spoofed DNS or
+	// QUIC replies). Proxied outbounds (SOCKS5 UDP ASSOCIATE) already pin the relay source and
+	// report the remote endpoint in their own framing, so they are not filtered here.
+	directUDP, _ := targetUDP.(*net.UDPConn)
+	var wantSrc netip.AddrPort
+	if directUDP != nil {
+		wantSrc = udpAddr.AddrPort()
+	}
 	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 
 	var lastActive atomic.Int64
@@ -286,9 +300,25 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 		buf := *bp
 		defer bufpool.Put(bp)
 
+		arm := true
 		for {
-			_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
-			n, _, err := targetUDP.ReadFrom(buf[2:])
+			if arm {
+				_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
+			}
+			arm = true
+			var n int
+			var err error
+			if directUDP != nil {
+				var src netip.AddrPort
+				n, src, err = directUDP.ReadFromUDPAddrPort(buf[2:])
+				if err == nil && !vlessUDPSourceMatches(src, wantSrc) {
+					// Keep the existing deadline so injected traffic cannot hold an idle session open.
+					arm = false
+					continue
+				}
+			} else {
+				n, _, err = targetUDP.ReadFrom(buf[2:])
+			}
 			if err != nil {
 				var ne net.Error
 				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idleDur {
@@ -351,6 +381,12 @@ func (s *Server) handleVLESSUDP(conn net.Conn, reader io.Reader, user *stats.Use
 
 	_ = targetUDP.Close()
 	<-done
+}
+
+// vlessUDPSourceMatches reports whether a datagram received from src on a direct UDP socket comes
+// from the session target want (IPv4-mapped IPv6 sources from dual-stack sockets are unmapped).
+func vlessUDPSourceMatches(src, want netip.AddrPort) bool {
+	return src.Port() == want.Port() && src.Addr().Unmap().WithZone("") == want.Addr().Unmap().WithZone("")
 }
 
 type xudpSubSession struct {
