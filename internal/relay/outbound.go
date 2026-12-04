@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -179,16 +180,26 @@ func dialCandidateAddrs(
 ) (net.Conn, error) {
 	var lastDialErr error
 	var lastV4Err error
-	limit := min(len(cands), 3)
-	for i := 0; i < limit; i++ {
-		if attemptCtx.Err() != nil {
-			break
-		}
-		ip := cands[i].Unmap()
+	// Filter ACL/private-IP blocked addresses up front so they never consume one of the
+	// (at most 3) dial attempts nor a share of the per-attempt time budget.
+	allowed := make([]netip.Addr, 0, min(len(cands), 3))
+	for _, c := range cands {
+		ip := c.Unmap()
 		if !route.AllowResolvedIP(ip) {
 			lastDialErr = errors.New("resolved IP blocked by ACL/private-IP policy")
 			continue
 		}
+		allowed = append(allowed, ip)
+		if len(allowed) == 3 {
+			break
+		}
+	}
+	limit := len(allowed)
+	for i := 0; i < limit; i++ {
+		if attemptCtx.Err() != nil {
+			break
+		}
+		ip := allowed[i]
 		rem := budget
 		if dl, ok := attemptCtx.Deadline(); ok {
 			if until := time.Until(dl); until < rem {
@@ -848,6 +859,9 @@ type ssClientConn struct {
 	writeNonce  [12]byte
 	unsentWire  []byte
 	writeBroken bool
+	// hdrSent flips to true once the target-address header is fully on the wire, so Read can skip
+	// writeMu entirely afterwards (a Write blocked on a stalled peer must never stall downloads).
+	hdrSent atomic.Bool
 
 	readMu    sync.Mutex
 	readAEAD  cipher.AEAD
@@ -987,6 +1001,7 @@ func (s *ssClientConn) Write(p []byte) (int, error) {
 			}
 			return sentPayload, err
 		}
+		s.markHeaderSentLocked()
 		bufpool.Put(bp)
 		if err != nil {
 			return sentPayload, err
@@ -1005,7 +1020,16 @@ func (s *ssClientConn) Write(p []byte) (int, error) {
 	return origLen, nil
 }
 
+func (s *ssClientConn) markHeaderSentLocked() {
+	if len(s.pendingHdr) == 0 && len(s.unsentWire) == 0 && !s.hdrSent.Load() {
+		s.hdrSent.Store(true)
+	}
+}
+
 func (s *ssClientConn) flushTargetHeaderIfNeeded() error {
+	if s.hdrSent.Load() {
+		return nil
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.writeBroken {
@@ -1015,6 +1039,7 @@ func (s *ssClientConn) flushTargetHeaderIfNeeded() error {
 		return err
 	}
 	if len(s.pendingHdr) == 0 {
+		s.markHeaderSentLocked()
 		return nil
 	}
 	hdr := s.pendingHdr
@@ -1063,11 +1088,15 @@ func (s *ssClientConn) flushTargetHeaderIfNeeded() error {
 		return werr
 	}
 	bufpool.Put(bp)
+	if werr == nil {
+		s.markHeaderSentLocked()
+	}
 	return werr
 }
 
 func (s *ssClientConn) Read(p []byte) (int, error) {
 	// Ensure target address header has been transmitted even on server-speaks-first protocols (SSH/SMTP/MySQL)!
+	// After the header is on the wire this is a lock-free atomic check, so reads are never coupled to writeMu.
 	if err := s.flushTargetHeaderIfNeeded(); err != nil {
 		return 0, err
 	}
@@ -1295,6 +1324,14 @@ type wsClientConn struct {
 	writeMu       sync.Mutex
 	deadlineMu    sync.Mutex
 	writeDeadline time.Time
+
+	// Pong replies queued by Read. The reader never blocks on writeMu (a Write stalled on a slow
+	// peer would otherwise freeze downloads); whoever holds writeMu flushes the latest pong
+	// (RFC 6455 5.5.3 allows answering only the most recent Ping) before releasing it.
+	pongMu      sync.Mutex
+	pongPending bool
+	pongData    [125]byte
+	pongLen     int
 }
 
 func (w *wsClientConn) SetWriteDeadline(t time.Time) error {
@@ -1338,7 +1375,7 @@ func (w *wsClientConn) Read(p []byte) (int, error) {
 				}
 				w.ctrlOp = 0
 				w.ctrlRead = 0
-				_ = w.writeControlFrame(0xA, pingData)
+				w.queuePong(pingData)
 				continue
 			}
 			var discardBuf [256]byte
@@ -1421,7 +1458,7 @@ func (w *wsClientConn) Read(p []byte) (int, error) {
 		}
 		if op == 0x9 { // Ping -> reply masked Pong with bounded write deadline
 			if plen == 0 {
-				_ = w.writeControlFrame(0xA, nil)
+				w.queuePong(nil)
 			} else {
 				w.ctrlOp = 0x9
 				w.ctrlRem = plen
@@ -1468,12 +1505,56 @@ func (w *wsClientConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (w *wsClientConn) writeControlFrame(opcode byte, p []byte) error {
+// queuePong records a Pong reply and sends it only if writeMu is free right now; otherwise the
+// current lock holder flushes it in unlockWrite. It never blocks the reader on writeMu.
+func (w *wsClientConn) queuePong(data []byte) {
+	w.pongMu.Lock()
+	w.pongLen = copy(w.pongData[:], data)
+	w.pongPending = true
+	w.pongMu.Unlock()
+	if w.writeMu.TryLock() {
+		w.unlockWrite()
+	}
+}
+
+func (w *wsClientConn) hasPendingPong() bool {
+	w.pongMu.Lock()
+	defer w.pongMu.Unlock()
+	return w.pongPending
+}
+
+// flushPendingPongLocked writes the queued Pong (if any). Caller must hold writeMu.
+func (w *wsClientConn) flushPendingPongLocked() {
+	w.pongMu.Lock()
+	if !w.pongPending {
+		w.pongMu.Unlock()
+		return
+	}
+	var buf [125]byte
+	n := copy(buf[:], w.pongData[:w.pongLen])
+	w.pongPending = false
+	w.pongMu.Unlock()
+	_ = w.writeControlFrameLocked(0xA, buf[:n])
+}
+
+// unlockWrite flushes any queued Pong and releases writeMu. The re-check after Unlock closes the
+// race where a reader queued a pong after our flush but failed TryLock because we still held it.
+func (w *wsClientConn) unlockWrite() {
+	for {
+		w.flushPendingPongLocked()
+		w.writeMu.Unlock()
+		if !w.hasPendingPong() || !w.writeMu.TryLock() {
+			return
+		}
+	}
+}
+
+// writeControlFrameLocked writes a control frame with a bounded (<=5s) write deadline so a
+// stalled peer cannot pin writeMu for the full data write deadline. Caller must hold writeMu.
+func (w *wsClientConn) writeControlFrameLocked(opcode byte, p []byte) error {
 	if len(p) > 125 {
 		p = p[:125]
 	}
-	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
 
 	w.deadlineMu.Lock()
 	pongDL := time.Now().Add(5 * time.Second)
@@ -1491,7 +1572,7 @@ func (w *wsClientConn) writeControlFrame(opcode byte, p []byte) error {
 
 func (w *wsClientConn) writeClientFrame(opcode byte, p []byte) error {
 	w.writeMu.Lock()
-	defer w.writeMu.Unlock()
+	defer w.unlockWrite()
 	return w.writeClientFrameLocked(opcode, p)
 }
 
