@@ -17,6 +17,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,7 +241,7 @@ func (s *Server) handleVMess(conn net.Conn) {
 //go:noinline
 func (s *Server) handshakeVMess(conn net.Conn) (*vmessStreamConn, *stats.UserEntry, string, uint16, byte, string) {
 	var br io.Reader = conn
-	if _, alreadyBuf := conn.(interface{ IsBufferedStream() bool }); !alreadyBuf {
+	if bs, ok := conn.(interface{ IsBufferedStream() bool }); !ok || !bs.IsBufferedStream() {
 		br = bufio.NewReaderSize(conn, 2048)
 	}
 
@@ -493,13 +494,15 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 	}
 	defer targetUDP.Close()
 
-	idleDur := time.Duration(s.cfg.UDPIdleSec) * time.Second
-	if idleDur < 10*time.Second {
-		idleDur = 60 * time.Second
+	directUDP, _ := targetUDP.(*net.UDPConn)
+	var wantSrc netip.AddrPort
+	if directUDP != nil {
+		wantSrc = udpAddr.AddrPort()
 	}
+	idleDur := s.udpIdleDur(10*time.Second, 60*time.Second)
 
 	var lastActive atomic.Int64
-	lastActive.Store(time.Now().Unix())
+	lastActive.Store(time.Now().UnixNano())
 
 	done := make(chan struct{})
 	go func() {
@@ -510,20 +513,38 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 		bp := bufpool.Get(bufpool.MaxUDPSize)
 		buf := *bp
 		defer bufpool.Put(bp)
+
+		arm := true
 		for {
-			_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
-			n, _, err := targetUDP.ReadFrom(buf)
+			if arm {
+				_ = targetUDP.SetReadDeadline(time.Now().Add(idleDur))
+			}
+			arm = true
+			var n int
+			var err error
+			if directUDP != nil {
+				var src netip.AddrPort
+				n, src, err = directUDP.ReadFromUDPAddrPort(buf)
+				if err == nil && !vlessUDPSourceMatches(src, wantSrc) {
+					// Keep the existing deadline so injected traffic cannot hold an idle session open.
+					arm = false
+					continue
+				}
+			} else {
+				n, _, err = targetUDP.ReadFrom(buf)
+			}
 			if err != nil {
 				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(lastActive.Load(), 0)) < idleDur {
+				if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idleDur {
 					continue
 				}
 				return
 			}
 			if n <= 0 || n > 65535-80 {
+				arm = false
 				continue
 			}
-			lastActive.Store(time.Now().Unix())
+			lastActive.Store(time.Now().UnixNano())
 			if ul := user.EffectiveLimiter(); ul != nil {
 				ul.Wait(n)
 			}
@@ -546,7 +567,7 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 		n, err := vmConn.readSingleChunk(inBuf)
 		if err != nil {
 			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(lastActive.Load(), 0)) < idleDur {
+			if errors.As(err, &ne) && ne.Timeout() && time.Since(time.Unix(0, lastActive.Load())) < idleDur {
 				continue
 			}
 			break
@@ -554,7 +575,7 @@ func (s *Server) handleVMessUDP(vmConn *vmessStreamConn, user *stats.UserEntry, 
 		if n == 0 {
 			continue
 		}
-		lastActive.Store(time.Now().Unix())
+		lastActive.Store(time.Now().UnixNano())
 		if ul := user.EffectiveLimiter(); ul != nil {
 			ul.Wait(n)
 		}
@@ -589,6 +610,7 @@ type vmessStreamConn struct {
 	readMu           sync.Mutex
 	readAEAD         cipher.AEAD
 	readLegacyCFB    bool
+	readEOF          bool
 	readMask         sha3.ShakeHash
 	readCount        uint16
 	hasPendingMask   bool
@@ -771,9 +793,19 @@ func (v *vmessStreamConn) Close() error {
 func (v *vmessStreamConn) readSingleChunk(dst []byte) (int, error) {
 	v.readMu.Lock()
 	defer v.readMu.Unlock()
+	return v.readSingleChunkLocked(dst)
+}
 
+func (v *vmessStreamConn) readSingleChunkLocked(dst []byte) (int, error) {
+	if v.readEOF {
+		return 0, io.EOF
+	}
 	if v.rawStream {
-		return v.reader.Read(dst)
+		n, err := v.reader.Read(dst)
+		if errors.Is(err, io.EOF) {
+			v.readEOF = true
+		}
+		return n, err
 	}
 
 	overhead := 0
@@ -802,6 +834,9 @@ func (v *vmessStreamConn) readSingleChunk(dst []byte) (int, error) {
 				break
 			}
 			if err != nil {
+				if v.hdrRead == 0 && errors.Is(err, io.EOF) {
+					v.readEOF = true
+				}
 				return 0, err
 			}
 		}
@@ -814,6 +849,7 @@ func (v *vmessStreamConn) readSingleChunk(dst []byte) (int, error) {
 		// Non-AEAD VMess streams (AES-128-CFB and SecurityTypeNone) signal EOF via a bare
 		// 2-byte length equal to 0 or padLen with no trailing FNV1a/padding body.
 		if v.readAEAD == nil && (size == 0 || size == padLen) {
+			v.readEOF = true
 			return 0, io.EOF
 		}
 		if size < overhead+padLen || size > 65535 {
@@ -871,6 +907,7 @@ func (v *vmessStreamConn) readSingleChunk(dst []byte) (int, error) {
 			}
 		}
 		bufpool.Put(bp)
+		v.readEOF = true
 		return 0, io.EOF
 	}
 
@@ -910,6 +947,8 @@ func (v *vmessStreamConn) readSingleChunk(dst []byte) (int, error) {
 
 func (v *vmessStreamConn) Read(p []byte) (int, error) {
 	v.readMu.Lock()
+	defer v.readMu.Unlock()
+
 	if len(v.leftover) > 0 {
 		n := copy(p, v.leftover)
 		v.leftover = v.leftover[n:]
@@ -918,11 +957,9 @@ func (v *vmessStreamConn) Read(p []byte) (int, error) {
 			v.readBuf = nil
 			v.leftover = nil
 		}
-		v.readMu.Unlock()
 		return n, nil
 	}
-	v.readMu.Unlock()
-	return v.readSingleChunk(p)
+	return v.readSingleChunkLocked(p)
 }
 
 func (v *vmessStreamConn) writeSingleChunk(part []byte) (int, error) {

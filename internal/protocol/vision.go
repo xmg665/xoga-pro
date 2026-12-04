@@ -86,6 +86,7 @@ type visionConn struct {
 
 	readMu        sync.Mutex
 	reader        io.Reader
+	readErr       error
 	withinPadding bool
 	checkedInit   bool
 	initHdr       [21]byte
@@ -176,11 +177,17 @@ func (v *visionConn) Read(p []byte) (int, error) {
 			v.leftover = v.leftover[n:]
 			return n, nil
 		}
+		if v.readErr != nil {
+			return 0, v.readErr
+		}
 
 		if !v.checkedInit {
 			for v.initRead < 21 {
 				n, err := v.reader.Read(v.initHdr[v.initRead:21])
 				v.initRead += n
+				if v.initRead >= 21 {
+					break
+				}
 				if err != nil {
 					if isVisionTimeout(err) {
 						// Preserve `checkedInit = false` & `initRead` across 150ms SNI peek timeouts!
@@ -188,6 +195,13 @@ func (v *visionConn) Read(p []byte) (int, error) {
 					}
 					v.checkedInit = true
 					if v.initRead > 0 {
+						prefixLen := min(v.initRead, 16)
+						if bytes.Equal(v.initHdr[:prefixLen], v.userUUID[:prefixLen]) {
+							clear(v.initHdr[:])
+							v.initRead = 0
+							v.readErr = io.ErrUnexpectedEOF
+							return 0, io.ErrUnexpectedEOF
+						}
 						v.withinPadding = false
 						nc := copy(p, v.initHdr[:v.initRead])
 						if nc < v.initRead {
@@ -271,7 +285,13 @@ func (v *visionConn) finishReadBlockLocked() error {
 		for v.hdrRead < 5 {
 			n, err := v.reader.Read(v.hdrBuf[v.hdrRead:5])
 			v.hdrRead += n
+			if v.hdrRead >= 5 {
+				break
+			}
 			if err != nil {
+				if !isVisionTimeout(err) && v.hdrRead > 0 && errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
 				return err
 			}
 		}

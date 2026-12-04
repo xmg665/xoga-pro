@@ -105,9 +105,9 @@ func freeLocalPort(t *testing.T, network string) int {
 }
 
 // TestExpiryAndQuotaInstantDisconnect verifies BOTH:
-// 1. Account expiry (`ReconcileUsers` removing an active user) immediately force-closes open long-lived streams
-//    AND preserves final unpushed traffic bytes in `HarvestTraffic`.
-// 2. Real-time byte quota (`RemainBytes > 0`) cuts off an active download mid-stream the instant remaining bytes hit 0.
+//  1. Account expiry (`ReconcileUsers` removing an active user) immediately force-closes open long-lived streams
+//     AND preserves final unpushed traffic bytes in `HarvestTraffic`.
+//  2. Real-time byte quota (`RemainBytes > 0`) cuts off an active download mid-stream the instant remaining bytes hit 0.
 func TestExpiryAndQuotaInstantDisconnect(t *testing.T) {
 	echoTCP, _ := startEchoTCPAndUDP(t)
 	srvPort := freeLocalPort(t, "tcp")
@@ -819,9 +819,9 @@ func TestVMessVisionAndAnyTLSDeepBugRegressions(t *testing.T) {
 		cmdPlain.WriteByte(0x01)
 		cmdPlain.Write(reqIV[:])
 		cmdPlain.Write(reqKey[:])
-		cmdPlain.WriteByte(0x11)              // respV
+		cmdPlain.WriteByte(0x11)               // respV
 		cmdPlain.WriteByte(0x01 | 0x04 | 0x08) // S | M | P
-		cmdPlain.WriteByte(0x03)              // AES-128-GCM
+		cmdPlain.WriteByte(0x03)               // AES-128-GCM
 		cmdPlain.WriteByte(0x00)
 		cmdPlain.WriteByte(0x01) // TCP
 		_ = binary.Write(&cmdPlain, binary.BigEndian, sshPort)

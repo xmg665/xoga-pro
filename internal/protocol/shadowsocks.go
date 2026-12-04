@@ -137,30 +137,65 @@ func (g *ssScanGuard) epoch() uint64 {
 	return uint64(time.Now().Unix()/g.failWindow) & 0xFFFFFFFF
 }
 
-// begin reports whether a full user scan may run for a packet/connection from ip.
-// On true the caller must call end with the number of users actually tried and the outcome.
-func (g *ssScanGuard) begin(ip netip.Addr) bool {
+func (g *ssScanGuard) refillLocked(now int64) {
+	if now > g.last {
+		g.tokens += float64(now-g.last) / 1e9 * g.rate
+		if g.tokens > g.burst {
+			g.tokens = g.burst
+		}
+	}
+	g.last = now
+}
+
+func (g *ssScanGuard) reserveFor(maxCost ...int) float64 {
+	if len(maxCost) == 0 || maxCost[0] <= 0 {
+		return 0
+	}
+	r := float64(maxCost[0])
+	if r > g.burst {
+		r = g.burst
+	}
+	return r
+}
+
+// begin reports whether a full user scan may run for a packet/connection from ip,
+// optionally reserving min(maxCost, burst) trials upfront so concurrent handshakes
+// cannot all pass begin simultaneously and drive tokens into unbounded negative debt.
+// On true the caller must call end with the number of users actually tried, the outcome,
+// and the same maxCost reservation.
+func (g *ssScanGuard) begin(ip netip.Addr, maxCost ...int) bool {
 	if slot, ok := g.slotFor(ip); ok {
 		v := slot.Load()
 		if v>>32 == g.epoch() && uint32(v) >= g.failLimit {
 			return false
 		}
 	}
+	reserve := g.reserveFor(maxCost...)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	now := time.Now().UnixNano()
-	g.tokens += float64(now-g.last) / 1e9 * g.rate
-	if g.tokens > g.burst {
-		g.tokens = g.burst
+	g.refillLocked(time.Now().UnixNano())
+	if g.tokens <= 0 {
+		return false
 	}
-	g.last = now
-	return g.tokens > 0
+	g.tokens -= reserve
+	if g.tokens < -g.burst {
+		g.tokens = -g.burst
+	}
+	return true
 }
 
-// end charges the global budget for tried key trials and records a failed scan for ip.
-func (g *ssScanGuard) end(ip netip.Addr, tried int, ok bool) {
+// end reconciles the global budget (refunding reserve - tried, clamped to [-burst, burst])
+// and records a failed scan for ip.
+func (g *ssScanGuard) end(ip netip.Addr, tried int, ok bool, maxCost ...int) {
+	reserve := g.reserveFor(maxCost...)
 	g.mu.Lock()
-	g.tokens -= float64(tried)
+	g.refillLocked(time.Now().UnixNano())
+	g.tokens += reserve - float64(tried)
+	if g.tokens > g.burst {
+		g.tokens = g.burst
+	} else if g.tokens < -g.burst {
+		g.tokens = -g.burst
+	}
 	g.mu.Unlock()
 	if ok {
 		return
@@ -235,7 +270,11 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 	}
 
 	if matchedUser == nil {
-		if !ssScan.begin(clientIP) {
+		maxTrials := len(idx.SSUsers)
+		if hintIdx >= 0 {
+			maxTrials--
+		}
+		if maxTrials <= 0 || !ssScan.begin(clientIP, maxTrials) {
 			return
 		}
 		tried := 0
@@ -259,7 +298,7 @@ func (s *Server) handleSSClassicAEADTCP(conn net.Conn) {
 				break
 			}
 		}
-		ssScan.end(clientIP, tried, matchedUser != nil)
+		ssScan.end(clientIP, tried, matchedUser != nil, maxTrials)
 	}
 	if matchedUser == nil || firstChunkLen <= 0 || firstChunkLen > 0x3FFF {
 		return
@@ -372,29 +411,52 @@ func (s *Server) handleSS2022TCP(conn net.Conn) {
 		}
 	} else {
 		clientIP := relay.ExtractClientIP(conn.RemoteAddr())
-		if !ssScan.begin(clientIP) {
-			return
-		}
 		var subkey [32]byte
-		tried := 0
-		for i := range idx.SSUsers {
-			tried++
-			u := &idx.SSUsers[i]
+		hintIdx := -1
+		if h, ok := s.ipHints.Lookup(clientIP); ok && h < len(idx.SSUsers) {
+			hintIdx = h
+			u := &idx.SSUsers[hintIdx]
 			deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
-			aead, err := cs.makeAEAD(subkey[:cs.keySize])
-			if err != nil {
-				continue
-			}
-			if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
-				matchedUser = u.User
-				sessionKey = u.MasterKey
-				decAEAD = aead
-				break
+			if aead, err := cs.makeAEAD(subkey[:cs.keySize]); err == nil {
+				if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
+					matchedUser = u.User
+					sessionKey = u.MasterKey
+					decAEAD = aead
+				}
 			}
 		}
-		ssScan.end(clientIP, tried, matchedUser != nil)
 		if matchedUser == nil {
-			return
+			maxTrials := len(idx.SSUsers)
+			if hintIdx >= 0 {
+				maxTrials--
+			}
+			if maxTrials <= 0 || !ssScan.begin(clientIP, maxTrials) {
+				return
+			}
+			tried := 0
+			for i := range idx.SSUsers {
+				if i == hintIdx {
+					continue
+				}
+				tried++
+				u := &idx.SSUsers[i]
+				deriveSSSubkey(cs, u.MasterKey, reqSalt[:cs.saltSize], subkey[:cs.keySize])
+				aead, err := cs.makeAEAD(subkey[:cs.keySize])
+				if err != nil {
+					continue
+				}
+				if _, err := aead.Open(fixedPlain[:0], zeroNonce[:], fixedEnc[:], nil); err == nil {
+					matchedUser = u.User
+					sessionKey = u.MasterKey
+					decAEAD = aead
+					s.ipHints.Store(clientIP, i)
+					break
+				}
+			}
+			ssScan.end(clientIP, tried, matchedUser != nil, maxTrials)
+			if matchedUser == nil {
+				return
+			}
 		}
 	}
 
@@ -478,6 +540,7 @@ type ssAEADStreamConn struct {
 	readMu          sync.Mutex
 	readAEAD        cipher.AEAD
 	readNonce       [12]byte
+	readEOF         bool
 	leftover        []byte
 	lenHdrBuf       [18]byte // preserves partial 18-byte length header across timeouts
 	lenHdrRead      int      // bytes of lenHdrBuf already read
@@ -516,6 +579,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 		c.leftover = c.leftover[n:]
 		return n, nil
 	}
+	if c.readEOF {
+		return 0, io.EOF
+	}
 
 	// Preserve both the 18-byte length header AND partial chunk body across short timeouts
 	// (e.g. 150ms SNI peek) without overwriting caller-set deadlines.
@@ -523,7 +589,13 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 		for c.lenHdrRead < 18 {
 			n, err := c.Conn.Read(c.lenHdrBuf[c.lenHdrRead:18])
 			c.lenHdrRead += n
+			if c.lenHdrRead >= 18 {
+				break
+			}
 			if err != nil {
+				if c.lenHdrRead == 0 && errors.Is(err, io.EOF) {
+					c.readEOF = true
+				}
 				return 0, err
 			}
 		}
@@ -539,6 +611,7 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 			chunkLen &= 0x3FFF
 		}
 		if chunkLen == 0 {
+			c.readEOF = true
 			return 0, io.EOF
 		}
 
@@ -551,6 +624,9 @@ func (c *ssAEADStreamConn) Read(p []byte) (int, error) {
 	for c.pendingBodyRead < c.pendingBodySize {
 		n, err := c.Conn.Read(enc[c.pendingBodyRead:c.pendingBodySize])
 		c.pendingBodyRead += n
+		if c.pendingBodyRead >= c.pendingBodySize {
+			break
+		}
 		if err != nil {
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
@@ -697,8 +773,12 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 	var natMu sync.Mutex
 	sessions := make(map[ssUDPKey]*ssUDPSession)
 	asyncSem := make(chan struct{}, 32)
+	var asyncWg sync.WaitGroup
+	udpCtx, udpCancel := context.WithCancel(context.Background())
 
 	defer func() {
+		udpCancel()
+		asyncWg.Wait()
 		natMu.Lock()
 		for _, sess := range sessions {
 			_ = sess.natConn.Close()
@@ -727,7 +807,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		if route.Action == acl.ActionBlock {
 			return
 		}
-		rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		rctx, rcancel := context.WithTimeout(udpCtx, 3*time.Second)
 		dstUDP, err := relay.ResolveUDPTargetForRoute(rctx, host, port, route, s.dnsRes)
 		if err != nil {
 			rcancel()
@@ -801,15 +881,20 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 				}
 				sess.lastSeen.Store(time.Now().UnixNano())
 				sessions[key] = sess
+				s.connWg.Add(1)
 				natMu.Unlock()
-				go s.pipeSSUDPReply(pc, clientAddr, sess, &natMu, sessions, key)
+				go s.pipeSSUDPReply(udpCtx, pc, clientAddr, sess, &natMu, sessions, key)
 			}
 		}
 
 		if ul := matchedUser.EffectiveLimiter(); ul != nil {
-			ul.Wait(len(payload))
+			if ul.WaitContext(udpCtx, len(payload)) != nil {
+				return
+			}
 		}
-		s.tracker.NodeLimiter.Wait(len(payload))
+		if s.tracker.NodeLimiter.WaitContext(udpCtx, len(payload)) != nil {
+			return
+		}
 		matchedUser.AddUpload(int64(len(payload)))
 		if matchedUser.IsDisabled() {
 			return
@@ -854,8 +939,12 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		}
 
 		if matchedUser == nil && len(idx.SSUsers) > 0 {
+			maxTrials := len(idx.SSUsers)
+			if hintIdx >= 0 {
+				maxTrials--
+			}
 			// Source addresses are spoofable, so this is bounded by the global scan budget.
-			if !ssScan.begin(clientIP) {
+			if maxTrials <= 0 || !ssScan.begin(clientIP, maxTrials) {
 				continue
 			}
 			tried := 0
@@ -878,7 +967,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 					break
 				}
 			}
-			ssScan.end(clientIP, tried, matchedUser != nil)
+			ssScan.end(clientIP, tried, matchedUser != nil, maxTrials)
 		}
 		if matchedUser == nil || matchedUser.IsDisabled() {
 			continue
@@ -907,7 +996,9 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 			_, hasSess := sessions[fastKey]
 			natMu.Unlock()
 			if hasSess {
+				matchedUser.AcquireAsyncWork()
 				dispatchUDP(clientAddr, clientIP, matchedUser, matchedKey, host, port, payload)
+				matchedUser.ReleaseAsyncWork()
 				continue
 			}
 		}
@@ -916,8 +1007,14 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 		copy(payCopy, payload)
 		select {
 		case asyncSem <- struct{}{}:
+			matchedUser.AcquireAsyncWork()
+			asyncWg.Add(1)
 			go func(ca net.Addr, cip netip.Addr, u *stats.UserEntry, mk []byte, h string, p uint16, data []byte) {
-				defer func() { <-asyncSem }()
+				defer func() {
+					u.ReleaseAsyncWork()
+					<-asyncSem
+					asyncWg.Done()
+				}()
 				dispatchUDP(ca, cip, u, mk, h, p, data)
 			}(clientAddr, clientIP, matchedUser, matchedKey, host, port, payCopy)
 		default:
@@ -926,6 +1023,7 @@ func (s *Server) serveShadowsocksUDP(pc net.PacketConn) {
 }
 
 func (s *Server) pipeSSUDPReply(
+	udpCtx context.Context,
 	mainPC net.PacketConn,
 	clientAddr net.Addr,
 	sess *ssUDPSession,
@@ -935,14 +1033,15 @@ func (s *Server) pipeSSUDPReply(
 ) {
 	defer func() {
 		_ = sess.natConn.Close()
-		if sess.user != nil {
-			sess.user.ReleaseUDPSession(sess.sessID)
-		}
 		natMu.Lock()
 		if sessions != nil && sessions[key] == sess {
 			delete(sessions, key)
 		}
 		natMu.Unlock()
+		if sess.user != nil {
+			sess.user.ReleaseUDPSession(sess.sessID)
+		}
+		s.connWg.Done()
 	}()
 
 	idle := s.udpIdleDur(10*time.Second, 60*time.Second)
@@ -969,9 +1068,15 @@ func (s *Server) pipeSSUDPReply(
 		}
 		sess.lastSeen.Store(time.Now().UnixNano())
 		if ul := sess.user.EffectiveLimiter(); ul != nil {
-			ul.Wait(n)
+			if ul.WaitContext(udpCtx, n) != nil {
+				bufpool.Put(bp)
+				return
+			}
 		}
-		s.tracker.NodeLimiter.Wait(n)
+		if s.tracker.NodeLimiter.WaitContext(udpCtx, n) != nil {
+			bufpool.Put(bp)
+			return
+		}
 		sess.user.AddDownload(int64(n))
 
 		// Build SOCKS5Addr + payload (guard nil/invalid IP from unexpected raddr types)

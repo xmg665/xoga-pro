@@ -58,7 +58,7 @@ type replayFilter struct {
 	active   atomic.Uint32 // index of the active generation in [0, replayGenerations)
 	rotateAt atomic.Int64  // unix seconds of the next time-based rotation
 	inserts  atomic.Int64  // insertions into the active generation (only tracked if genTokens > 0)
-	rotating atomic.Bool   // single-rotator guard
+	rotateMu sync.Mutex    // single-rotator guard (blocking on time rotation, TryLock on count rotation)
 	hits     atomic.Uint64 // replays detected (metric)
 }
 
@@ -150,13 +150,19 @@ func (f *replayFilter) CheckAndMark(token []byte) bool {
 // Hits returns the number of replays detected since start.
 func (f *replayFilter) Hits() uint64 { return f.hits.Load() }
 
-// rotate advances the active generation. Only one goroutine rotates at a time; others keep using
-// the current generations (they never touch the generation being cleared).
+// rotate advances the active generation. Time-based callers block on rotateMu and re-check
+// rotateAt so concurrent callers after a multi-window idle period (>= 2*window, steps == 2)
+// never mark into a stale generation that is about to be rotated out; count-based callers use
+// TryLock so packet hot paths remain non-blocking.
 func (f *replayFilter) rotate(st *replayState, now int64, byCount bool) {
-	if !f.rotating.CompareAndSwap(false, true) {
-		return
+	if byCount {
+		if !f.rotateMu.TryLock() {
+			return
+		}
+	} else {
+		f.rotateMu.Lock()
 	}
-	defer f.rotating.Store(false)
+	defer f.rotateMu.Unlock()
 
 	due := f.rotateAt.Load()
 	if byCount {
@@ -179,9 +185,9 @@ func (f *replayFilter) rotate(st *replayState, now int64, byCount bool) {
 		for i := range g {
 			g[i].Store(0)
 		}
+		f.inserts.Store(0)
 		f.active.Store(next)
 	}
-	f.inserts.Store(0)
 	f.rotateAt.Store(now + st.window)
 }
 
