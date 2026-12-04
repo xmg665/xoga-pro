@@ -63,6 +63,7 @@ type UserEntry struct {
 	activeTCP atomic.Int32
 	activeMux atomic.Int32
 	activeUDP atomic.Int32
+	asyncWork atomic.Int32  // detached relay/UDP worker goroutines still accounting final bytes
 	disabled  atomic.Bool   // set true immediately when account expires or exceeds traffic quota
 	hasQuota  atomic.Bool   // true when real-time byte quota enforcement is active
 	quotaRem  atomic.Int64  // real-time remaining bytes before instant kick when hasQuota == true
@@ -83,6 +84,7 @@ type UserEntry struct {
 	connsMu     sync.Mutex
 	nextConnID  atomic.Uint64
 	activeConns map[uint64]io.Closer
+	disabledCh  chan struct{} // lazily allocated; closed when user is disabled/kicked
 
 	// Per-user active client IPs (lazily allocated only when user connects -> saves ~28 MiB across multi-node idle users)
 	ipMu        sync.RWMutex
@@ -202,6 +204,10 @@ func (u *UserEntry) DisableAndKick() int {
 	}
 	u.connsMu.Lock()
 	u.disabled.Store(true)
+	if u.disabledCh != nil {
+		close(u.disabledCh)
+		u.disabledCh = nil
+	}
 	conns := u.activeConns
 	u.activeConns = nil
 	u.connsMu.Unlock()
@@ -225,6 +231,10 @@ func (u *UserEntry) disableOnQuotaExhausted(observedGen uint64) {
 		return
 	}
 	u.disabled.Store(true)
+	if u.disabledCh != nil {
+		close(u.disabledCh)
+		u.disabledCh = nil
+	}
 	conns := u.activeConns
 	u.activeConns = nil
 	u.connsMu.Unlock()
@@ -232,6 +242,48 @@ func (u *UserEntry) disableOnQuotaExhausted(observedGen uint64) {
 	for _, c := range conns {
 		if c != nil {
 			_ = c.Close()
+		}
+	}
+}
+
+var closedStructCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// DisabledDone returns a channel that closes as soon as the user is disabled or kicked.
+// Allocated lazily only when awaited (0 B overhead for idle users).
+func (u *UserEntry) DisabledDone() <-chan struct{} {
+	if u == nil {
+		return nil
+	}
+	if u.disabled.Load() {
+		return closedStructCh
+	}
+	u.connsMu.Lock()
+	defer u.connsMu.Unlock()
+	if u.disabled.Load() {
+		return closedStructCh
+	}
+	if u.disabledCh == nil {
+		u.disabledCh = make(chan struct{})
+	}
+	return u.disabledCh
+}
+
+// AcquireAsyncWork / ReleaseAsyncWork pin this UserEntry against retired-entry GC while detached
+// sub-stream or UDP worker goroutines finish accounting final bytes after session slots release.
+func (u *UserEntry) AcquireAsyncWork() {
+	if u != nil {
+		u.asyncWork.Add(1)
+	}
+}
+
+func (u *UserEntry) ReleaseAsyncWork() {
+	if u != nil {
+		if u.asyncWork.Add(-1) < 0 {
+			u.asyncWork.Store(0)
 		}
 	}
 }
@@ -258,9 +310,9 @@ func (u *UserEntry) UpdateLimits(speedLimitBps int64, deviceLimit int, tcpLimit 
 	}
 }
 
-// activeSessions reports how many TCP/sub-stream, mux and UDP sessions still reference this entry.
+// activeSessions reports how many TCP/sub-stream, mux, UDP, and detached worker goroutines still reference this entry.
 func (u *UserEntry) activeSessions() int32 {
-	return u.activeTCP.Load() + u.activeMux.Load() + u.activeUDP.Load()
+	return u.activeTCP.Load() + u.activeMux.Load() + u.activeUDP.Load() + u.asyncWork.Load()
 }
 
 func (u *UserEntry) AddUpload(n int64) {

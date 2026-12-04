@@ -79,19 +79,21 @@ type Config struct {
 	DyLimitWhiteUserIDs map[int]struct{}
 
 	// Static limits & intervals
-	DeviceLimitEnable   bool    // enforce per-user online IP/device limit (default false)
-	UserConnLimit       int     // max concurrent IP/devices per user when DeviceLimitEnable=true (0 = follow panel device_limit)
-	UserSpeedLimit      float64 // Mbps static per-user cap (0 = follow panel speed_limit)
-	UserTCPLimit        int     // max concurrent TCP streams per user (0 = unlimited)
-	NodeSpeedLimit      float64 // Mbps total node cap (0 = unlimited)
-	CheckInterval       int     // seconds between panel config/user pulls
-	SubmitInterval      int     // seconds between traffic/alive pushes
-	ForbiddenBitTorrent bool
-	ForbiddenPorts      string // e.g. "25,26,6881-6999" (soga forbidden_ports)
-	BanPrivateIP        bool   // block RFC1918/loopback/link-local/reserved targets (default true; set ban_private_ip=false to allow)
-	VLESS               bool   // soga `vless=true` when `server_type=v2ray`
-	VLESSFlow           string // soga `vless_flow=` (e.g. `xtls-rprx-vision`)
-	V2rayReduceMemory   bool   // soga `v2ray_reduce_memory=true`
+	DeviceLimitEnable      bool    // enforce per-user online IP/device limit (default false)
+	UserConnLimit          int     // max concurrent IP/devices per user when DeviceLimitEnable=true (0 = follow panel device_limit)
+	UserSpeedLimit         float64 // Mbps static per-user cap (0 = follow panel speed_limit)
+	UserTCPLimit           int     // max concurrent TCP streams per user (0 = unlimited)
+	NodeSpeedLimit         float64 // Mbps total node cap (0 = unlimited)
+	CheckInterval          int     // seconds between panel config/user pulls
+	SubmitInterval         int     // seconds between traffic/alive pushes
+	CheckIntervalExplicit  bool    // true when check_interval was explicitly configured
+	SubmitIntervalExplicit bool    // true when submit_interval was explicitly configured
+	ForbiddenBitTorrent    bool
+	ForbiddenPorts         string // e.g. "25,26,6881-6999" (soga forbidden_ports)
+	BanPrivateIP           bool   // block RFC1918/loopback/link-local/reserved targets (default true; set ban_private_ip=false to allow)
+	VLESS                  bool   // soga `vless=true` when `server_type=v2ray`
+	VLESSFlow              string // soga `vless_flow=` (e.g. `xtls-rprx-vision`)
+	V2rayReduceMemory      bool   // soga `v2ray_reduce_memory=true`
 
 	// REALITY / Hysteria2 / AnyTLS local overrides (optional when pulled from panel)
 	Reality            bool
@@ -343,10 +345,12 @@ func (c *Config) ApplyKV(key, val string) {
 	case "check_interval":
 		if n, err := strconv.Atoi(val); err == nil && n >= 5 {
 			c.CheckInterval = n
+			c.CheckIntervalExplicit = true
 		}
 	case "submit_interval":
 		if n, err := strconv.Atoi(val); err == nil && n >= 5 {
 			c.SubmitInterval = n
+			c.SubmitIntervalExplicit = true
 		}
 	case "forbidden_bit_torrent":
 		c.ForbiddenBitTorrent = parseBool(val, true)

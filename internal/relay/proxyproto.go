@@ -29,8 +29,10 @@ var proxyV2Sig = [12]byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 
 type ProxyProtoListener struct {
 	net.Listener
 	RequireHeader bool // when `force_proxy_protocol=true`, reject non-PROXY connections
-	// TrustedCIDRs overrides the process-wide default allowlist when non-empty.
-	TrustedCIDRs []netip.Prefix
+	// TrustedCIDRs overrides the process-wide default allowlist when non-empty, or unconditionally
+	// (including an explicit empty slice) when TrustedCIDRsConfigured is true.
+	TrustedCIDRs           []netip.Prefix
+	TrustedCIDRsConfigured bool
 }
 
 var defaultProxyProtoTrusted atomic.Pointer[[]netip.Prefix]
@@ -83,7 +85,7 @@ func ParseProxyProtocolTrustedCIDRs(entries []string) ([]netip.Prefix, []string)
 }
 
 func (l *ProxyProtoListener) trustedCIDRs() []netip.Prefix {
-	if len(l.TrustedCIDRs) > 0 {
+	if l.TrustedCIDRsConfigured || len(l.TrustedCIDRs) > 0 {
 		return l.TrustedCIDRs
 	}
 	if p := defaultProxyProtoTrusted.Load(); p != nil {
